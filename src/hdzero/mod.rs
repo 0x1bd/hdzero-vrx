@@ -1,12 +1,18 @@
 mod color;
+mod encoder;
+mod fields;
 mod fir;
 mod ofdm;
 mod picture;
+mod quality;
+mod repair;
 mod resampler;
 mod tables;
+pub mod tx;
 
 pub use ofdm::Demodulator;
 pub use picture::PictureDecoder;
+pub use repair::{Repair, risk_map};
 pub use resampler::Resampler;
 
 #[derive(Clone, Copy)]

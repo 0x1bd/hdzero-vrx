@@ -1,23 +1,49 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use crate::dataset::DatasetConfig;
 use crate::hdzero::Format;
+use crate::synth::SynthConfig;
 
 pub const USAGE: &str = "Usage:
-  hdzero-vrx replay FILE.cs16 [--realtime] [--format 720p60-standard|720p60-nano|540p90|540p60]
-  hdzero-vrx stream [--format 720p60-standard|720p60-nano|540p90|540p60]
+  hdzero-vrx replay FILE.cs16 [--realtime] [--repair] [--format 720p60-standard|720p60-nano|540p90|540p60]
+  hdzero-vrx stream [--repair] [--format 720p60-standard|720p60-nano|540p90|540p60]
+  hdzero-vrx synth [--seconds S] [--snr DB] [--offset-hz HZ] [--ppm PPM] [--seed N]
+                   [--fades PER_SECOND] [--fade-ms MS] [--fade-db DB]
+                   [--scene card|flight] [--picture FRAMES.rgbx] [--truth SENT.rgbx]
+  hdzero-vrx score SENT.rgbx DECODED.rgbx [WIDTHxHEIGHT] [--aligned MATCHED.rgbx]
+  hdzero-vrx dataset FRAMES.rgbx OUTPUT_DIR [--snr DB] [--fades PER_SECOND] [--seed N]
+                     [--antennas N] [--echoes N]
 
-Both modes accept --msps 20|40 and --offset-hz HZ.";
+Replay and stream also accept --msps 20|40 and --offset-hz HZ.
+Replay and stream write raw RGBX to stdout.
+Synth writes a synthetic 720p60 VTX as 40 MS/s CS16 to stdout, from a test card or 960x720
+RGBX frames (looped), and with --truth the pictures it sent; score compares those with what
+a receiver decoded (--aligned writes the sent picture matched to each decoded one).";
+
+pub enum Command {
+    Iq(Config),
+    Synth(SynthConfig),
+    Dataset(DatasetConfig),
+    Score {
+        truth: PathBuf,
+        decoded: PathBuf,
+        width: usize,
+        height: usize,
+        aligned: Option<PathBuf>,
+    },
+}
 
 pub struct Config {
     pub source: Option<PathBuf>,
     pub realtime: bool,
+    pub repair: bool,
     pub format: Format,
     pub input_msps: u32,
     pub offset_hz: f64,
 }
 
-pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Config>, String> {
+pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>, String> {
     let Some(mode) = args.next() else {
         return Ok(None);
     };
@@ -30,12 +56,71 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Config>,
             }
             Some(path.into())
         }
+        Some("synth") => return parse_synth(args).map(|config| config.map(Command::Synth)),
+        Some("score") => {
+            let truth = args.next().ok_or("missing sent pictures")?;
+            if truth == "--help" || truth == "-h" {
+                return Ok(None);
+            }
+            let decoded = args.next().ok_or("missing decoded pictures")?;
+            let (mut width, mut height) = (960, 720);
+            let mut aligned = None;
+            while let Some(arg) = args.next() {
+                if arg == "--aligned" {
+                    aligned = Some(args.next().ok_or("missing value for --aligned")?.into());
+                } else {
+                    (width, height) = dimensions(&arg)?;
+                }
+            }
+            return Ok(Some(Command::Score {
+                truth: truth.into(),
+                decoded: decoded.into(),
+                width,
+                height,
+                aligned,
+            }));
+        }
+        Some("dataset") => {
+            let source = args.next().ok_or("missing source frames")?;
+            if source == "--help" || source == "-h" {
+                return Ok(None);
+            }
+            let output = args.next().ok_or("missing output directory")?;
+            let mut config = DatasetConfig {
+                source: source.into(),
+                output: output.into(),
+                snr_db: 10.0,
+                fade_rate: 0.0,
+                seed: 1,
+                antennas: 0,
+                echoes: 0,
+            };
+            while let Some(name) = args.next() {
+                let value = args
+                    .next()
+                    .and_then(|value| value.into_string().ok())
+                    .ok_or_else(|| format!("missing value for {}", name.to_string_lossy()))?;
+                let invalid = || format!("invalid value for {}", name.to_string_lossy());
+                match name.to_str() {
+                    Some("--snr") => config.snr_db = value.parse().map_err(|_| invalid())?,
+                    Some("--fades") => config.fade_rate = value.parse().map_err(|_| invalid())?,
+                    Some("--seed") => config.seed = value.parse().map_err(|_| invalid())?,
+                    Some("--antennas") => {
+                        config.antennas = value.parse().map_err(|_| invalid())?;
+                    }
+                    Some("--echoes") => config.echoes = value.parse().map_err(|_| invalid())?,
+                    _ => return Err(format!("unknown option {}", name.to_string_lossy())),
+                }
+            }
+            return Ok(Some(Command::Dataset(config)));
+        }
         Some("stream") => None,
         _ => return Err(format!("unknown mode {}", mode.to_string_lossy())),
     };
 
     let mut format = Format::Standard720p60;
     let mut realtime = false;
+    let mut repair = false;
     let mut input_msps = None;
     let mut offset_hz: f64 = -1.98e6;
     while let Some(option) = args.next() {
@@ -43,6 +128,10 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Config>,
             Some("-h" | "--help") => return Ok(None),
             Some("--realtime") if source.is_some() => {
                 realtime = true;
+                continue;
+            }
+            Some("--repair") => {
+                repair = true;
                 continue;
             }
             Some("--format" | "--msps" | "--offset-hz") => {}
@@ -84,11 +173,94 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Config>,
     if !offset_hz.is_finite() || offset_hz.abs() >= f64::from(input_msps) * 0.5e6 {
         return Err("carrier offset is outside the input bandwidth".into());
     }
-    Ok(Some(Config {
+    Ok(Some(Command::Iq(Config {
         source,
         realtime,
+        repair,
         format,
         input_msps,
         offset_hz,
-    }))
+    })))
+}
+
+fn dimensions(size: &OsString) -> Result<(usize, usize), String> {
+    let (width, height) = size
+        .to_str()
+        .and_then(|size| size.split_once('x'))
+        .ok_or("frame dimensions must be WIDTHxHEIGHT")?;
+    let width = width.parse::<usize>().map_err(|_| "invalid frame width")?;
+    let height = height
+        .parse::<usize>()
+        .map_err(|_| "invalid frame height")?;
+    if !(16..=4096).contains(&width) || !(16..=4096).contains(&height) {
+        return Err("width and height must each be between 16 and 4096".into());
+    }
+    Ok((width, height))
+}
+
+fn parse_synth(mut args: impl Iterator<Item = OsString>) -> Result<Option<SynthConfig>, String> {
+    let mut config = SynthConfig {
+        seconds: 2.0,
+        snr_db: 30.0,
+        offset_hz: -1.98e6,
+        clock_ppm: 0.0,
+        fade_rate: 0.0,
+        fade_ms: 2.0,
+        fade_db: 25.0,
+        seed: 1,
+        picture: None,
+        flight: false,
+        truth: None,
+    };
+    while let Some(option) = args.next() {
+        let name = option.to_string_lossy().into_owned();
+        if name == "-h" || name == "--help" {
+            return Ok(None);
+        }
+        let value = args
+            .next()
+            .ok_or_else(|| format!("missing value for {name}"))?;
+        let number = || {
+            value
+                .to_str()
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| format!("invalid value for {name}"))
+        };
+        match name.as_str() {
+            "--seconds" => config.seconds = number()?,
+            "--snr" => config.snr_db = number()?,
+            "--offset-hz" => config.offset_hz = number()?,
+            "--ppm" => config.clock_ppm = number()?,
+            "--fades" => config.fade_rate = number()?,
+            "--fade-ms" => config.fade_ms = number()?,
+            "--fade-db" => config.fade_db = number()?,
+            "--seed" => {
+                config.seed = value
+                    .to_str()
+                    .and_then(|value| value.parse().ok())
+                    .ok_or("invalid seed")?;
+            }
+            "--picture" => config.picture = Some(value.into()),
+            "--scene" => {
+                config.flight = match value.to_str() {
+                    Some("card") => false,
+                    Some("flight") => true,
+                    _ => return Err("scene must be card or flight".into()),
+                };
+            }
+            "--truth" => config.truth = Some(value.into()),
+            _ => return Err(format!("unknown option {name}")),
+        }
+    }
+    if !(config.seconds > 0.0 && config.seconds <= 3600.0) {
+        return Err("seconds must be between 0 and 3600".into());
+    }
+    if config.offset_hz.abs() >= 20e6 - 13.5e6 {
+        return Err("carrier offset puts the signal outside 40 MS/s".into());
+    }
+    if config.fade_rate < 0.0 || config.fade_ms <= 0.0 || config.fade_db < 0.0 {
+        return Err("fades must be non-negative, and last longer than 0 ms".into());
+    }
+    Ok(Some(config))
 }

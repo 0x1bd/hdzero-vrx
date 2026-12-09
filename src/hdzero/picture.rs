@@ -4,13 +4,13 @@ use std::ops::Range;
 use super::tables::{CFIELD, LUMA_TAB, ZIGZAG};
 use super::{Layout, color};
 
-struct Bits {
+pub(super) struct Bits {
     word: u128,
-    len: usize,
+    pub(super) len: usize,
 }
 
 impl Bits {
-    fn new(cells: &[u8]) -> Self {
+    pub(super) fn new(cells: &[u8]) -> Self {
         let mut signs = 0u64;
         let mut magnitudes = 0u64;
         let mut chunks = cells.chunks_exact(8);
@@ -36,14 +36,14 @@ impl Bits {
         Self { word, len }
     }
 
-    fn number(&self, start: usize, width: usize) -> i32 {
+    pub(super) fn number(&self, start: usize, width: usize) -> i32 {
         if width == 0 || start >= 128 {
             return 0;
         }
         ((self.word << start) >> (128 - width)) as i32
     }
 
-    fn signed(&self, sign: usize, magnitude: i32) -> i32 {
+    pub(super) fn signed(&self, sign: usize, magnitude: i32) -> i32 {
         (1 - 2 * self.number(sign, 1)) * magnitude
     }
 
@@ -76,7 +76,7 @@ fn unpack_eight(cells: [u8; 8]) -> (u64, u64) {
     (gather(swapped), gather(swapped >> 2))
 }
 
-fn luma(bits: Bits) -> [i32; 32] {
+pub(super) fn luma(bits: Bits) -> [i32; 32] {
     let mut out = [0; 32];
     let (dc, ac) = LUMA_TAB[bits.number(0, 6) as usize];
     let mut start = 99;
@@ -113,7 +113,7 @@ fn luma(bits: Bits) -> [i32; 32] {
     out
 }
 
-fn chroma(bits: Bits) -> [i32; 16] {
+pub(super) fn chroma(bits: Bits) -> [i32; 16] {
     let mut out = [0; 16];
     let code = bits.number(0, 5) as usize;
     let mut start = 10;

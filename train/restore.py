@@ -1,0 +1,173 @@
+import os
+import random
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+HEIGHT, WIDTH = 720, 960
+ROWS, COLUMNS = 90, 120
+
+
+class Sequence:
+    def __init__(self, path):
+        self.path = path
+        self.received = np.memmap(os.path.join(path, "received.rgb"), np.uint8, "r").reshape(-1, HEIGHT, WIDTH, 3)
+        self.truth = np.memmap(os.path.join(path, "truth.rgb"), np.uint8, "r").reshape(-1, HEIGHT, WIDTH, 3)
+        self.risk = np.memmap(os.path.join(path, "risk.f32"), np.float32, "r").reshape(-1, ROWS, COLUMNS, 4)
+        self.index = np.fromfile(os.path.join(path, "index.u32"), np.uint32)
+        with open(os.path.join(path, "channel.txt")) as file:
+            snr, fades = file.read().split()
+        self.snr, self.fades = float(snr), float(fades)
+
+    def __len__(self):
+        return len(self.index)
+
+
+def sequences(root):
+    found = []
+    for name in sorted(os.listdir(root)):
+        path = os.path.join(root, name)
+        if os.path.getsize(os.path.join(path, "index.u32")) >= 4 * 4:
+            found.append(Sequence(path))
+    return found
+
+
+def starts(sequence, length):
+    steps = np.diff(sequence.index.astype(np.int64)) == 1
+    return [start for start in range(len(sequence) - length + 1) if steps[start:start + length - 1].all()]
+
+
+def risk_features(risk):
+    mse = torch.log1p(risk[..., :3]) / 10.0
+    header = risk[..., 3:4]
+    features = torch.cat([mse, header], -1).permute(0, 3, 1, 2)
+    return F.interpolate(features, scale_factor=8, mode="nearest")
+
+
+def to_tensor(pixels, device):
+    return torch.from_numpy(np.ascontiguousarray(pixels)).to(device).permute(0, 3, 1, 2).float() / 255.0
+
+
+def batch(pool, size, length, crop, device):
+    received, truth, risk = [], [], []
+    for _ in range(size):
+        sequence, choices = random.choice(pool)
+        start = random.choice(choices)
+        y = random.randrange(0, (HEIGHT - crop) // 8 + 1) * 8
+        x = random.randrange(0, (WIDTH - crop) // 16 + 1) * 16
+        frames = slice(start, start + length)
+        r = sequence.received[frames, y:y + crop, x:x + crop]
+        t = sequence.truth[frames, y:y + crop, x:x + crop]
+        k = sequence.risk[frames, y // 8:(y + crop) // 8, x // 8:(x + crop) // 8]
+        if random.random() < 0.5:
+            r, t, k = r[:, :, ::-1], t[:, :, ::-1], k[:, :, ::-1]
+        received.append(r)
+        truth.append(t)
+        risk.append(k)
+    received = to_tensor(np.stack(received).reshape(-1, crop, crop, 3), device).view(size, length, 3, crop, crop)
+    truth = to_tensor(np.stack(truth).reshape(-1, crop, crop, 3), device).view(size, length, 3, crop, crop)
+    risk = torch.from_numpy(np.ascontiguousarray(np.stack(risk))).to(device)
+    risk = risk_features(risk.view(-1, crop // 8, crop // 8, 4)).view(size, length, 4, crop, crop)
+    return received, truth, risk
+
+
+def block(inputs, outputs):
+    return nn.Sequential(
+        nn.Conv2d(inputs, outputs, 3, padding=1),
+        nn.LeakyReLU(0.1, inplace=True),
+        nn.Conv2d(outputs, outputs, 3, padding=1),
+        nn.LeakyReLU(0.1, inplace=True),
+    )
+
+
+class Restorer(nn.Module):
+    def __init__(self, width=48, levels=4):
+        super().__init__()
+        widths = [width * 2 ** level for level in range(levels)]
+        self.encoders = nn.ModuleList()
+        inputs = 10
+        for w in widths:
+            self.encoders.append(block(inputs, w))
+            inputs = w
+        self.middle = block(widths[-1], widths[-1] * 2)
+        self.ups = nn.ModuleList()
+        self.decoders = nn.ModuleList()
+        inputs = widths[-1] * 2
+        for w in reversed(widths):
+            self.ups.append(nn.ConvTranspose2d(inputs, w, 2, stride=2))
+            self.decoders.append(block(2 * w, w))
+            inputs = w
+        self.out = nn.Conv2d(widths[0], 3, 1)
+
+    def forward(self, received, risk, previous):
+        x = torch.cat([received, risk, previous], 1)
+        skips = []
+        for encoder in self.encoders:
+            x = encoder(x)
+            skips.append(x)
+            x = F.max_pool2d(x, 2)
+        x = self.middle(x)
+        for up, decoder, skip in zip(self.ups, self.decoders, reversed(skips)):
+            x = decoder(torch.cat([up(x), skip], 1))
+        return received + self.out(x)
+
+
+def run_sequence(model, received, risk):
+    outputs = []
+    previous = received[:, 0]
+    for step in range(received.shape[1]):
+        output = model(received[:, step], risk[:, step], previous)
+        outputs.append(output)
+        previous = output.clamp(0, 1)
+    return torch.stack(outputs, 1)
+
+
+class Compact(nn.Module):
+    def __init__(self, scale, widths):
+        super().__init__()
+        self.scale = scale
+        inputs = 6 * scale * scale + 4
+        self.encoders = nn.ModuleList()
+        for w in widths[:-1]:
+            self.encoders.append(block(inputs, w))
+            inputs = w
+        self.middle = block(inputs, widths[-1])
+        self.ups = nn.ModuleList()
+        self.decoders = nn.ModuleList()
+        inputs = widths[-1]
+        for w in reversed(widths[:-1]):
+            self.ups.append(nn.ConvTranspose2d(inputs, w, 2, stride=2))
+            self.decoders.append(block(2 * w, w))
+            inputs = w
+        self.out = nn.Conv2d(inputs, 3 * scale * scale, 3, padding=1)
+
+    def forward(self, received, risk, previous):
+        s = self.scale
+        x = torch.cat([F.pixel_unshuffle(received, s), F.pixel_unshuffle(previous, s), F.avg_pool2d(risk, s)], 1)
+        skips = []
+        for encoder in self.encoders:
+            x = encoder(x)
+            skips.append(x)
+            x = F.max_pool2d(x, 2)
+        x = self.middle(x)
+        for up, decoder, skip in zip(self.ups, self.decoders, reversed(skips)):
+            x = decoder(torch.cat([up(x), skip], 1))
+        return received + F.pixel_shuffle(self.out(x), s)
+
+
+def build(arch):
+    kind, *rest = arch.split(":")
+    if kind == "unet":
+        return Restorer(int(rest[0]))
+    return Compact(int(rest[0]), [int(w) for w in rest[1].split(",")])
+
+
+def cost(model, device="cuda"):
+    from torch.utils.flop_counter import FlopCounterMode
+    received = torch.zeros(1, 3, HEIGHT, WIDTH, device=device)
+    risk = torch.zeros(1, 4, HEIGHT, WIDTH, device=device)
+    with torch.no_grad(), FlopCounterMode(display=False) as counter:
+        model(received, risk, received)
+    return counter.get_total_flops() / 2 / 1e9

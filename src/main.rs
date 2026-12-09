@@ -1,6 +1,11 @@
 mod cli;
+mod dataset;
+#[cfg(test)]
+mod eval;
 mod hdzero;
 mod latency;
+mod score;
+mod synth;
 mod video;
 
 use std::fs::File;
@@ -10,8 +15,8 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cli::Config;
-use hdzero::{Demodulator, PictureDecoder, Resampler};
+use cli::{Command, Config};
+use hdzero::{Demodulator, PictureDecoder, Repair, Resampler};
 use latency::{IngressClock, Latencies};
 use video::{Frame, ImageProcessor, Passthrough};
 
@@ -25,8 +30,11 @@ fn receive(
 ) -> io::Result<()> {
     let layout = config.format.layout();
     let mut resampler = Resampler::new(config.input_msps, layout.ofdm_msps, config.offset_hz);
-    let mut demodulator = Demodulator::new(layout);
+    let mut demodulator = Demodulator::new(layout, config.repair);
     let picture_decoder = PictureDecoder::new(layout);
+    let mut repair = config.repair.then(|| Repair::new(layout));
+    let gap = 4 * u64::from(layout.ofdm_msps) * 1_000_000 / layout.fps as u64;
+    let mut previous_frame = None;
     let mut bytes = vec![0; BLOCK_BYTES];
     let mut iq = Vec::with_capacity(BLOCK_BYTES / 4);
     let mut pixels = vec![0; layout.frame_bytes()];
@@ -71,10 +79,21 @@ fn receive(
             ingress.record(pairs, Instant::now());
             resampler.process(&bytes[..complete], &mut iq);
             demodulator.process(&iq, |cells, update| {
-                picture_decoder.decode_rows(cells, &mut pixels, update.rows);
+                if repair.is_none() {
+                    picture_decoder.decode_rows(cells, &mut pixels, update.rows);
+                }
                 let Some((first, last)) = update.completed else {
                     return true;
                 };
+                if let (Some(repair), Some(uncertainty)) = (&mut repair, update.uncertainty) {
+                    if previous_frame
+                        .is_some_and(|previous: u64| first.saturating_sub(previous) > gap)
+                    {
+                        repair.reset();
+                    }
+                    previous_frame = Some(first);
+                    repair.process(cells, uncertainty, &mut pixels);
+                }
                 let decoded = Instant::now();
                 let mut frame = Frame {
                     pixels: &mut pixels,
@@ -109,6 +128,19 @@ fn receive(
         if now >= report_at {
             let (locked, evm, drops) = demodulator.status();
             latencies.report(locked, evm, drops);
+            if let Some(repair) = &repair {
+                let stats = repair.stats;
+                eprintln!(
+                    "repair trusted={} partial={} erased={} capped={} motion={:.1},{:.1} zoom={:.4}",
+                    stats.trusted,
+                    stats.partial,
+                    stats.erased,
+                    stats.capped,
+                    stats.model.x,
+                    stats.model.y,
+                    stats.model.zoom
+                );
+            }
             report_at = now + Duration::from_secs(1);
         }
     }
@@ -121,23 +153,40 @@ fn receive(
     Ok(())
 }
 
-fn run(config: Config) -> io::Result<()> {
+fn run(command: Command) -> io::Result<()> {
+    if let Command::Score {
+        truth,
+        decoded,
+        width,
+        height,
+        aligned,
+    } = &command
+    {
+        return score::run(truth, decoded, *width, *height, aligned.as_deref());
+    }
+    if let Command::Dataset(config) = &command {
+        return dataset::run(config);
+    }
     let stdout = io::stdout();
     if stdout.is_terminal() {
         return Err(io::Error::other(
-            "pipe or redirect stdout for raw RGBX output",
+            "pipe or redirect stdout for raw RGBX or CS16 output",
         ));
     }
     let output = File::from(stdout.as_fd().try_clone_to_owned()?);
-    match &config.source {
-        Some(path) => receive(&config, File::open(path)?, output, Passthrough),
-        None => receive(&config, io::stdin().lock(), output, Passthrough),
+    match command {
+        Command::Iq(config) => match &config.source {
+            Some(path) => receive(&config, File::open(path)?, output, Passthrough),
+            None => receive(&config, io::stdin().lock(), output, Passthrough),
+        },
+        Command::Synth(config) => synth::run(&config, output),
+        Command::Score { .. } | Command::Dataset(_) => unreachable!(),
     }
 }
 
 fn main() -> ExitCode {
-    let config = match cli::parse(std::env::args_os().skip(1)) {
-        Ok(Some(config)) => config,
+    let command = match cli::parse(std::env::args_os().skip(1)) {
+        Ok(Some(command)) => command,
         Ok(None) => {
             println!("{}", cli::USAGE);
             return ExitCode::SUCCESS;
@@ -147,7 +196,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match run(config) {
+    match run(command) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(error) => {
