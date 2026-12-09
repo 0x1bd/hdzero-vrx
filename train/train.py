@@ -61,16 +61,28 @@ def main():
     parser.add_argument("--crop", type=int, default=256)
     parser.add_argument("--arch", default="unet:48")
     parser.add_argument("--loaders", type=int, default=3)
+    parser.add_argument("--sets", default="train")
+    parser.add_argument("--tests", default="test")
+    parser.add_argument("--teacher", default="")
+    parser.add_argument("--teacher-arch", default="unet:48")
+    parser.add_argument("--teacher-weight", type=float, default=0.5)
     parser.add_argument("--rate", type=float, default=3e-4)
     parser.add_argument("--name", default="unet48")
     arguments = parser.parse_args()
     device = "cuda"
     torch.backends.cudnn.benchmark = True
-    train = [(sequence, starts(sequence, arguments.length)) for sequence in sequences(os.path.join(arguments.data, "train"))]
+    pool = [sequence for name in arguments.sets.split(",") for sequence in sequences(os.path.join(arguments.data, name))]
+    train = [(sequence, starts(sequence, arguments.length)) for sequence in pool]
     train = [(sequence, choices) for sequence, choices in train if choices]
     print(f"training sequences {len(train)} frames {sum(len(sequence) for sequence, _ in train)}", flush=True)
-    test = sequences(os.path.join(arguments.data, "test"))
+    tests = {name: sequences(os.path.join(arguments.data, name)) for name in arguments.tests.split(",")}
     model = build(arguments.arch).to(device)
+    teacher = None
+    if arguments.teacher:
+        teacher = build(arguments.teacher_arch).to(device)
+        teacher.load_state_dict(torch.load(arguments.teacher, map_location=device))
+        teacher.eval()
+        teacher.requires_grad_(False)
     print(f"{arguments.arch} parameters {sum(p.numel() for p in model.parameters()) / 1e6:.3f} M cost {cost(model):.2f} GMAC/frame", flush=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=arguments.rate, weight_decay=1e-4)
     schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, arguments.rate, total_steps=arguments.steps, pct_start=0.03)
@@ -91,7 +103,12 @@ def main():
         received, truth, risk = batches.get()
         with torch.autocast("cuda", torch.float16):
             output = run_sequence(model, received, risk)
+            if teacher is not None:
+                with torch.no_grad():
+                    guide = run_sequence(teacher, received, risk).float().clamp(0, 1)
         loss = (output.float() - truth).abs().mean()
+        if teacher is not None:
+            loss = loss + arguments.teacher_weight * (output.float() - guide).abs().mean()
         optimizer.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
@@ -105,9 +122,13 @@ def main():
             running = 0.0
         if step % 2000 == 0 or step == arguments.steps:
             torch.save(model.state_dict(), os.path.join(folder, f"{arguments.name}.pt"))
-            print(summarize(evaluate(model, test[::4], device, frames=12)), flush=True)
+            for name, test in tests.items():
+                print(name, flush=True)
+                print(summarize(evaluate(model, test[::4], device, frames=12)), flush=True)
     print("final", flush=True)
-    print(summarize(evaluate(model, test, device)), flush=True)
+    for name, test in tests.items():
+        print(name, flush=True)
+        print(summarize(evaluate(model, test, device)), flush=True)
 
 
 if __name__ == "__main__":

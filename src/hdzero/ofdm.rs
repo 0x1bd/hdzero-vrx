@@ -24,6 +24,11 @@ const LOUD: f32 = 1.08;
 const LONG_EVERY: u64 = 7;
 const PILOT_RATE: f32 = 0.15;
 const HOLD: usize = 512;
+const FRAME_SYMBOLS: usize = 426;
+const FIRST_PICTURE_SYMBOL: usize = 19;
+const ODD_SYMBOL: usize = 23;
+const FLY_MAX: usize = 30;
+const STALE_RUN: u8 = 32;
 
 struct DataCarrier {
     bin: usize,
@@ -78,6 +83,8 @@ pub struct Demodulator {
     inner_middle: f32,
     picture_power: f32,
     last_start: Option<u64>,
+    cycle: Option<u8>,
+    fly: usize,
     odd_start: Option<u64>,
     power: f32,
     evm: f32,
@@ -166,6 +173,8 @@ impl Demodulator {
             inner_middle: INNER_CLEAN,
             picture_power: 0.0,
             last_start: None,
+            cycle: None,
+            fly: 0,
             odd_start: None,
             power: 0.0,
             evm: 0.0,
@@ -332,6 +341,8 @@ impl Demodulator {
         self.inner_middle = INNER_CLEAN;
         self.picture_power = 0.0;
         self.last_start = None;
+        self.cycle = None;
+        self.fly = 0;
         self.odd_start = None;
         self.power = 0.0;
         for antenna in &mut self.antennas {
@@ -522,6 +533,9 @@ impl Demodulator {
         } else {
             self.special_run.saturating_add(1)
         };
+        if self.special_run > STALE_RUN {
+            self.picture_power = 0.0;
+        }
         let end = self.sample_base + (at + T) as u64;
         let start = (self.special_run == 13 && symbol >= 15)
             .then(|| {
@@ -533,7 +547,26 @@ impl Demodulator {
                 )
             })
             .flatten();
-        if let Some(start) = start {
+        let scheduled = self
+            .last_start
+            .zip(self.cycle)
+            .map(|(last, cycle)| last + frame_length(cycle))
+            .filter(|&due| {
+                start.is_none()
+                    && self.layout.symbol_count == FRAME_SYMBOLS
+                    && self.fly < FLY_MAX
+                    && symbol == due + 15
+            });
+        if scheduled.is_some() {
+            self.cycle = self.cycle.map(|cycle| (cycle + 1) % LONG_EVERY as u8);
+            self.fly += 1;
+        } else if let Some(start) = start {
+            self.cycle = self
+                .last_start
+                .and_then(|last| next_cycle(self.cycle, start - last));
+            self.fly = 0;
+        }
+        if let Some(start) = start.or(scheduled) {
             self.dropped += u64::from(self.frame.is_some());
             self.last_start = Some(start);
             self.odd_start = None;
@@ -561,7 +594,12 @@ impl Demodulator {
         frame.noise += noise;
         frame.strip_symbols += 1;
         frame.strip_noise += noise;
-        if picture {
+        let carries = if self.layout.symbol_count == FRAME_SYMBOLS {
+            offset >= FIRST_PICTURE_SYMBOL && offset != ODD_SYMBOL
+        } else {
+            picture
+        };
+        if carries {
             let masks = DATA_MASKS[phase];
             let mut error = 0.0;
             for (&point, &mask) in equalized.iter().zip(masks) {
@@ -700,6 +738,24 @@ fn header_start(
     let moved = odd_start.is_some_and(|odd| whole(start - odd));
     *odd_start = Some(start);
     moved.then_some(start)
+}
+
+fn frame_length(cycle: u8) -> u64 {
+    FRAME_SYMBOLS as u64 + u64::from(u64::from(cycle) == LONG_EVERY - 1)
+}
+
+fn next_cycle(cycle: Option<u8>, gap: u64) -> Option<u8> {
+    if let Some(mut cycle) = cycle {
+        let mut total = 0;
+        while total < gap && total < 64 * (LONG_EVERY * FRAME_SYMBOLS as u64 + 1) {
+            total += frame_length(cycle);
+            cycle = (cycle + 1) % LONG_EVERY as u8;
+        }
+        if total == gap {
+            return Some(cycle);
+        }
+    }
+    (gap == FRAME_SYMBOLS as u64 + 1).then_some(0)
 }
 
 fn track_pilots(
