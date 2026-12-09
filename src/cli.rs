@@ -6,7 +6,7 @@ use crate::hdzero::Format;
 use crate::synth::SynthConfig;
 
 pub const USAGE: &str = "Usage:
-  hdzero-vrx replay FILE.cs16 [--realtime] [--repair] [--format 720p60-standard|720p60-nano|540p90|540p60]
+  hdzero-vrx replay FILE.cs16 [--b FILE-b.cs16] [--realtime] [--repair] [--format 720p60-standard|720p60-nano|540p90|540p60]
   hdzero-vrx stream [--repair] [--format 720p60-standard|720p60-nano|540p90|540p60]
   hdzero-vrx synth [--seconds S] [--snr DB] [--offset-hz HZ] [--ppm PPM] [--seed N]
                    [--fades PER_SECOND] [--fade-ms MS] [--fade-db DB]
@@ -36,6 +36,7 @@ pub enum Command {
 
 pub struct Config {
     pub source: Option<PathBuf>,
+    pub antenna_b: Option<PathBuf>,
     pub realtime: bool,
     pub repair: bool,
     pub format: Format,
@@ -123,6 +124,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
     let mut repair = false;
     let mut input_msps = None;
     let mut offset_hz: f64 = -1.98e6;
+    let mut antenna_b = None;
     while let Some(option) = args.next() {
         match option.to_str() {
             Some("-h" | "--help") => return Ok(None),
@@ -132,6 +134,10 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
             }
             Some("--repair") => {
                 repair = true;
+                continue;
+            }
+            Some("--b") if source.is_some() => {
+                antenna_b = Some(args.next().ok_or("missing antenna B recording")?.into());
                 continue;
             }
             Some("--format" | "--msps" | "--offset-hz") => {}
@@ -175,6 +181,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
     }
     Ok(Some(Command::Iq(Config {
         source,
+        antenna_b,
         realtime,
         repair,
         format,

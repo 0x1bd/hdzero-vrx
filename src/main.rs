@@ -25,18 +25,23 @@ const BLOCK_BYTES: usize = 8192 * 4;
 fn receive(
     config: &Config,
     mut input: impl Read,
+    mut antenna_b: Option<impl Read>,
     mut output: impl Write,
     mut processor: impl ImageProcessor,
 ) -> io::Result<()> {
     let layout = config.format.layout();
     let mut resampler = Resampler::new(config.input_msps, layout.ofdm_msps, config.offset_hz);
-    let mut demodulator = Demodulator::new(layout, config.repair);
+    let mut resampler_b = Resampler::new(config.input_msps, layout.ofdm_msps, config.offset_hz);
+    let antennas = 1 + usize::from(antenna_b.is_some());
+    let mut demodulator = Demodulator::with_antennas(layout, config.repair, antennas);
     let picture_decoder = PictureDecoder::new(layout);
     let mut repair = config.repair.then(|| Repair::new(layout));
     let gap = 4 * u64::from(layout.ofdm_msps) * 1_000_000 / layout.fps as u64;
     let mut previous_frame = None;
     let mut bytes = vec![0; BLOCK_BYTES];
     let mut iq = Vec::with_capacity(BLOCK_BYTES / 4);
+    let mut bytes_b = vec![0; BLOCK_BYTES];
+    let mut iq_b = Vec::with_capacity(BLOCK_BYTES / 4);
     let mut pixels = vec![0; layout.frame_bytes()];
     let mut ingress = IngressClock::new(config.input_msps, layout.ofdm_msps);
     let mut latencies = Latencies::new();
@@ -66,6 +71,12 @@ fn receive(
         }
         let available = retained + count;
         let complete = available / 4 * 4;
+        if let Some(antenna_b) = &mut antenna_b {
+            match antenna_b.read_exact(&mut bytes_b[..complete]) {
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+                result => result?,
+            }
+        }
         pairs += (complete / 4) as u64;
         if config.realtime {
             let deadline =
@@ -78,7 +89,13 @@ fn receive(
         if complete > 0 {
             ingress.record(pairs, Instant::now());
             resampler.process(&bytes[..complete], &mut iq);
-            demodulator.process(&iq, |cells, update| {
+            let streams: &[&[_]] = if antenna_b.is_some() {
+                resampler_b.process(&bytes_b[..complete], &mut iq_b);
+                &[&iq, &iq_b]
+            } else {
+                &[&iq]
+            };
+            demodulator.process_antennas(streams, |cells, update| {
                 if repair.is_none() {
                     picture_decoder.decode_rows(cells, &mut pixels, update.rows);
                 }
@@ -176,8 +193,17 @@ fn run(command: Command) -> io::Result<()> {
     let output = File::from(stdout.as_fd().try_clone_to_owned()?);
     match command {
         Command::Iq(config) => match &config.source {
-            Some(path) => receive(&config, File::open(path)?, output, Passthrough),
-            None => receive(&config, io::stdin().lock(), output, Passthrough),
+            Some(path) => {
+                let antenna_b = config.antenna_b.as_ref().map(File::open).transpose()?;
+                receive(&config, File::open(path)?, antenna_b, output, Passthrough)
+            }
+            None => receive(
+                &config,
+                io::stdin().lock(),
+                None::<File>,
+                output,
+                Passthrough,
+            ),
         },
         Command::Synth(config) => synth::run(&config, output),
         Command::Score { .. } | Command::Dataset(_) => unreachable!(),

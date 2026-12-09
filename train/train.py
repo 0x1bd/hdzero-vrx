@@ -19,24 +19,36 @@ def evaluate(model, pool, device, frames=None):
         for sequence in pool:
             count = len(sequence) if frames is None else min(frames, len(sequence))
             previous = None
+            last = None
             for step in range(count):
                 received = to_tensor(sequence.received[step:step + 1], device)
                 truth = to_tensor(sequence.truth[step:step + 1], device)
                 risk = risk_features(torch.from_numpy(np.ascontiguousarray(sequence.risk[step:step + 1])).to(device))
                 if previous is None or sequence.index[step] != sequence.index[step - 1] + 1:
                     previous = received
+                    last = None
                 output = model(received, risk, previous).float().clamp(0, 1)
                 previous = output
-                rows.append((sequence.snr, metrics(received, truth), metrics(output, truth)))
+                rows.append(
+                    (
+                        sequence.snr,
+                        metrics(received, truth, last and (last[0], last[2])),
+                        metrics(output, truth, last and (last[1], last[2])),
+                    )
+                )
+                last = (received, output, truth)
     model.train()
     return rows
 
 
-def metrics(picture, truth):
+def metrics(picture, truth, last=None):
     error = (picture - truth).float()
     mse = error.pow(2).mean().item()
     blocks = F.avg_pool2d(error.abs().mean(1, keepdim=True), 8) * 255.0
-    return 10 * math.log10(1.0 / max(mse, 1e-10)), (blocks > 12).float().mean().item()
+    flicker = math.nan
+    if last is not None:
+        flicker = 255.0 * ((picture - last[0]) - (truth - last[1])).abs().mean().item()
+    return 10 * math.log10(1.0 / max(mse, 1e-10)), (blocks > 12).float().mean().item(), flicker
 
 
 def summarize(rows):
@@ -44,10 +56,11 @@ def summarize(rows):
     for low, high in [(5, 7), (7, 9), (9, 11), (11, 13), (13, 17)]:
         chosen = [row for row in rows if low <= row[0] < high]
         if chosen:
-            before = np.mean([row[1] for row in chosen], 0)
-            after = np.mean([row[2] for row in chosen], 0)
+            before = np.nanmean([row[1] for row in chosen], 0)
+            after = np.nanmean([row[2] for row in chosen], 0)
             lines.append(
                 f"snr {low}-{high}: psnr {before[0]:.2f} -> {after[0]:.2f} broken {100 * before[1]:.1f}% -> {100 * after[1]:.1f}%"
+                f" flicker {before[2]:.2f} -> {after[2]:.2f}"
             )
     return "\n".join(lines)
 
@@ -66,6 +79,10 @@ def main():
     parser.add_argument("--teacher", default="")
     parser.add_argument("--teacher-arch", default="unet:48")
     parser.add_argument("--teacher-weight", type=float, default=0.5)
+    parser.add_argument("--temporal", type=float, default=0.0)
+    parser.add_argument("--edges", type=float, default=0.0)
+    parser.add_argument("--init", default="")
+    parser.add_argument("--evaluate-only", action="store_true")
     parser.add_argument("--rate", type=float, default=3e-4)
     parser.add_argument("--name", default="unet48")
     arguments = parser.parse_args()
@@ -77,6 +94,13 @@ def main():
     print(f"training sequences {len(train)} frames {sum(len(sequence) for sequence, _ in train)}", flush=True)
     tests = {name: sequences(os.path.join(arguments.data, name)) for name in arguments.tests.split(",")}
     model = build(arguments.arch).to(device)
+    if arguments.init:
+        model.load_state_dict(torch.load(arguments.init, map_location=device))
+    if arguments.evaluate_only:
+        for name in arguments.tests.split(","):
+            print(name, flush=True)
+            print(summarize(evaluate(model, sequences(os.path.join(arguments.data, name)), device)), flush=True)
+        return
     teacher = None
     if arguments.teacher:
         teacher = build(arguments.teacher_arch).to(device)
@@ -109,6 +133,16 @@ def main():
         loss = (output.float() - truth).abs().mean()
         if teacher is not None:
             loss = loss + arguments.teacher_weight * (output.float() - guide).abs().mean()
+        if arguments.temporal:
+            change = output.float()[:, 1:] - output.float()[:, :-1]
+            wanted = truth[:, 1:] - truth[:, :-1]
+            loss = loss + arguments.temporal * (change - wanted).abs().mean()
+        if arguments.edges:
+            o = output.float()
+            loss = loss + arguments.edges * (
+                ((o[..., 1:, :] - o[..., :-1, :]) - (truth[..., 1:, :] - truth[..., :-1, :])).abs().mean()
+                + ((o[..., 1:] - o[..., :-1]) - (truth[..., 1:] - truth[..., :-1])).abs().mean()
+            )
         optimizer.zero_grad(set_to_none=True)
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)

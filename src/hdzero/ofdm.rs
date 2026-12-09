@@ -100,6 +100,7 @@ struct Timing {
 }
 
 impl Demodulator {
+    #[cfg(test)]
     pub fn new(layout: Layout, measure_uncertainty: bool) -> Self {
         Self::with_antennas(layout, measure_uncertainty, 1)
     }
@@ -182,6 +183,7 @@ impl Demodulator {
         }
     }
 
+    #[cfg(test)]
     pub fn process(
         &mut self,
         samples: &[Complex32],
