@@ -13,6 +13,7 @@ pub struct DatasetConfig {
     pub seed: u64,
     pub antennas: usize,
     pub echoes: usize,
+    pub swing_db: f64,
 }
 
 pub fn run(config: &DatasetConfig) -> io::Result<()> {
@@ -40,7 +41,13 @@ pub fn run(config: &DatasetConfig) -> io::Result<()> {
             config.fade_rate,
             seconds,
             config.echoes,
-        ),
+        )
+        .into_iter()
+        .map(|antenna| tx::Antenna {
+            swing_db: config.swing_db,
+            ..antenna
+        })
+        .collect(),
         ..Options::default()
     };
     let antennas = config.antennas.max(1);

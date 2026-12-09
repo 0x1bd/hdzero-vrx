@@ -10,51 +10,149 @@ mod video;
 
 use std::fs::File;
 use std::io::{self, IsTerminal, Read, Write};
+use std::ops::Range;
 use std::os::fd::AsFd;
 use std::process::ExitCode;
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use cli::{Command, Config};
-use hdzero::{Demodulator, PictureDecoder, Repair, Resampler};
+use hdzero::{CellQuality, Demodulator, PictureDecoder, Repair, Resampler};
 use latency::{IngressClock, Latencies};
+use rustfft::num_complex::Complex32;
 use video::{Frame, ImageProcessor, Passthrough};
 
 const BLOCK_BYTES: usize = 8192 * 4;
+const QUEUE: usize = 16;
+
+struct Block<T> {
+    data: Vec<T>,
+    pairs: u64,
+    arrived: Instant,
+}
+
+struct Update {
+    frame: u64,
+    offset: usize,
+    cells: Vec<u8>,
+    rows: Range<usize>,
+    completed: Option<Completed>,
+}
+
+struct Completed {
+    first_sample: u64,
+    first_input: Instant,
+    last_input: Instant,
+    uncertainty: Option<Vec<CellQuality>>,
+}
+
+type Status = Mutex<(bool, f32, u64)>;
+
+fn recycled<T>(spares: &Receiver<Vec<T>>, capacity: usize) -> Vec<T> {
+    spares
+        .try_recv()
+        .unwrap_or_else(|_| Vec::with_capacity(capacity))
+}
 
 fn receive(
     config: &Config,
     mut input: impl Read,
     mut antenna_b: Option<impl Read>,
-    mut output: impl Write,
-    mut processor: impl ImageProcessor,
+    output: impl Write + Send,
+    processor: impl ImageProcessor + Send,
 ) -> io::Result<()> {
     let layout = config.format.layout();
-    let mut resampler = Resampler::new(config.input_msps, layout.ofdm_msps, config.offset_hz);
-    let mut resampler_b = Resampler::new(config.input_msps, layout.ofdm_msps, config.offset_hz);
     let antennas = 1 + usize::from(antenna_b.is_some());
-    let mut demodulator = Demodulator::with_antennas(layout, config.repair, antennas);
-    let picture_decoder = PictureDecoder::new(layout);
-    let mut repair = config.repair.then(|| Repair::new(layout));
-    let gap = 4 * u64::from(layout.ofdm_msps) * 1_000_000 / layout.fps as u64;
-    let mut previous_frame = None;
-    let mut bytes = vec![0; BLOCK_BYTES];
-    let mut iq = Vec::with_capacity(BLOCK_BYTES / 4);
-    let mut bytes_b = vec![0; BLOCK_BYTES];
-    let mut iq_b = Vec::with_capacity(BLOCK_BYTES / 4);
-    let mut pixels = vec![0; layout.frame_bytes()];
-    let mut ingress = IngressClock::new(config.input_msps, layout.ofdm_msps);
-    let mut latencies = Latencies::new();
-    let mut pairs = 0u64;
-    let mut retained = 0;
-    let started = Instant::now();
-    let mut report_at = started + Duration::from_secs(1);
-    let mut error = None;
+    let status: Status = Mutex::new((false, 0.0, 0));
     eprintln!(
         "{}x{} at {} fps, {} MS/s, offset {:.0} Hz",
         layout.width, layout.height, layout.fps, config.input_msps, config.offset_hz,
     );
 
+    thread::scope(|scope| {
+        let (update_sender, updates) = sync_channel::<Update>(QUEUE);
+        let (cell_spares_sender, cell_spares) = channel::<Vec<u8>>();
+        let status = &status;
+        let writer = scope.spawn(move || {
+            write_frames(
+                config,
+                updates,
+                cell_spares_sender,
+                output,
+                processor,
+                status,
+            )
+        });
+
+        let mut iq_receivers = Vec::new();
+        let mut iq_spare_senders = Vec::new();
+        let mut byte_senders = Vec::new();
+        let mut byte_spares = Vec::new();
+        for _ in 0..antennas {
+            let (byte_sender, blocks) = sync_channel::<Block<u8>>(QUEUE);
+            let (byte_spare_sender, byte_spare) = channel::<Vec<u8>>();
+            let (iq_sender, iq_receiver) = sync_channel::<Block<Complex32>>(QUEUE);
+            let (iq_spare_sender, iq_spare) = channel::<Vec<Complex32>>();
+            let mut resampler =
+                Resampler::new(config.input_msps, layout.ofdm_msps, config.offset_hz);
+            scope.spawn(move || {
+                for block in blocks {
+                    let mut iq = recycled(&iq_spare, BLOCK_BYTES / 4);
+                    resampler.process(&block.data, &mut iq);
+                    let next = Block {
+                        data: iq,
+                        pairs: block.pairs,
+                        arrived: block.arrived,
+                    };
+                    let _ = byte_spare_sender.send(block.data);
+                    if iq_sender.send(next).is_err() {
+                        break;
+                    }
+                }
+            });
+            byte_senders.push(byte_sender);
+            byte_spares.push(byte_spare);
+            iq_receivers.push(iq_receiver);
+            iq_spare_senders.push(iq_spare_sender);
+        }
+
+        scope.spawn(move || {
+            demodulate(
+                config,
+                iq_receivers,
+                iq_spare_senders,
+                update_sender,
+                cell_spares,
+                status,
+            )
+        });
+
+        let read = read_blocks(
+            config,
+            &mut input,
+            antenna_b.as_mut(),
+            &byte_senders,
+            &byte_spares,
+        );
+        drop(byte_senders);
+        let written = writer.join().expect("output thread panicked");
+        read.and(written)
+    })
+}
+
+fn read_blocks(
+    config: &Config,
+    input: &mut impl Read,
+    mut antenna_b: Option<&mut impl Read>,
+    senders: &[SyncSender<Block<u8>>],
+    spares: &[Receiver<Vec<u8>>],
+) -> io::Result<()> {
+    let mut bytes = vec![0; BLOCK_BYTES];
+    let mut pairs = 0u64;
+    let mut retained = 0;
+    let started = Instant::now();
     loop {
         let count = match input.read(&mut bytes[retained..]) {
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -67,15 +165,19 @@ fn receive(
                     "CS16 input ends with an incomplete I/Q pair",
                 ));
             }
-            break;
+            return Ok(());
         }
         let available = retained + count;
         let complete = available / 4 * 4;
+        let mut block_b = None;
         if let Some(antenna_b) = &mut antenna_b {
-            match antenna_b.read_exact(&mut bytes_b[..complete]) {
-                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
+            let mut data = recycled(&spares[1], BLOCK_BYTES);
+            data.resize(complete, 0);
+            match antenna_b.read_exact(&mut data) {
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 result => result?,
             }
+            block_b = Some(data);
         }
         pairs += (complete / 4) as u64;
         if config.realtime {
@@ -87,83 +189,170 @@ fn receive(
             }
         }
         if complete > 0 {
-            ingress.record(pairs, Instant::now());
-            resampler.process(&bytes[..complete], &mut iq);
-            let streams: &[&[_]] = if antenna_b.is_some() {
-                resampler_b.process(&bytes_b[..complete], &mut iq_b);
-                &[&iq, &iq_b]
-            } else {
-                &[&iq]
-            };
-            demodulator.process_antennas(streams, |cells, update| {
-                if repair.is_none() {
-                    picture_decoder.decode_rows(cells, &mut pixels, update.rows);
-                }
-                let Some((first, last)) = update.completed else {
-                    return true;
+            let arrived = Instant::now();
+            let mut data = recycled(&spares[0], BLOCK_BYTES);
+            data.clear();
+            data.extend_from_slice(&bytes[..complete]);
+            let blocks = std::iter::once(data).chain(block_b);
+            for (sender, data) in senders.iter().zip(blocks) {
+                let block = Block {
+                    data,
+                    pairs,
+                    arrived,
                 };
-                if let (Some(repair), Some(uncertainty)) = (&mut repair, update.uncertainty) {
-                    if previous_frame
-                        .is_some_and(|previous: u64| first.saturating_sub(previous) > gap)
-                    {
-                        repair.reset();
-                    }
-                    previous_frame = Some(first);
-                    repair.process(cells, uncertainty, &mut pixels);
+                if sender.send(block).is_err() {
+                    return Ok(());
                 }
-                let decoded = Instant::now();
-                let mut frame = Frame {
-                    pixels: &mut pixels,
-                    layout,
-                    first_input: ingress.arrival(first),
-                    last_input: ingress.arrival(last),
-                };
-                processor.process(&mut frame);
-                let processed = Instant::now();
-                if let Err(failure) = output.write_all(&frame.pixels[..frame.layout.frame_bytes()])
-                {
-                    error = Some(failure);
-                    return false;
-                }
-                let done = Instant::now();
-                latencies.record([
-                    done - frame.first_input,
-                    decoded - frame.last_input,
-                    processed - decoded,
-                    done - processed,
-                    done - frame.last_input,
-                ]);
-                true
-            });
-            if let Some(error) = error.take() {
-                return Err(error);
             }
         }
         retained = available - complete;
         bytes.copy_within(complete..available, 0);
+    }
+}
+
+fn demodulate(
+    config: &Config,
+    streams: Vec<Receiver<Block<Complex32>>>,
+    spares: Vec<Sender<Vec<Complex32>>>,
+    updates: SyncSender<Update>,
+    cell_spares: Receiver<Vec<u8>>,
+    status: &Status,
+) {
+    let layout = config.format.layout();
+    let mut demodulator = Demodulator::with_antennas(layout, config.repair, streams.len());
+    let mut ingress = IngressClock::new(config.input_msps, layout.ofdm_msps);
+    let mut blocks = Vec::with_capacity(streams.len());
+    let mut sent = (u64::MAX, 0);
+    loop {
+        blocks.clear();
+        for stream in &streams {
+            match stream.recv() {
+                Ok(block) => blocks.push(block),
+                Err(_) => return,
+            }
+        }
+        ingress.record(blocks[0].pairs, blocks[0].arrived);
+        let samples: Vec<&[Complex32]> = blocks.iter().map(|block| &block.data[..]).collect();
+        let mut open = true;
+        demodulator.process_antennas(&samples, |cells, update| {
+            if sent.0 != update.frame {
+                sent = (update.frame, 0);
+            }
+            let mut delta = recycled(&cell_spares, cells.len());
+            delta.clear();
+            delta.extend_from_slice(&cells[sent.1..]);
+            let offset = sent.1;
+            sent.1 = cells.len();
+            let completed = update.completed.map(|(first, last)| Completed {
+                first_sample: first,
+                first_input: ingress.arrival(first),
+                last_input: ingress.arrival(last),
+                uncertainty: update.uncertainty.map(<[CellQuality]>::to_vec),
+            });
+            open = updates
+                .send(Update {
+                    frame: update.frame,
+                    offset,
+                    cells: delta,
+                    rows: update.rows,
+                    completed,
+                })
+                .is_ok();
+            open
+        });
+        *status.lock().unwrap() = demodulator.status();
+        for (block, spare) in blocks.drain(..).zip(&spares) {
+            let _ = spare.send(block.data);
+        }
+        if !open {
+            return;
+        }
+    }
+}
+
+fn write_frames(
+    config: &Config,
+    updates: Receiver<Update>,
+    spares: Sender<Vec<u8>>,
+    mut output: impl Write,
+    mut processor: impl ImageProcessor,
+    status: &Status,
+) -> io::Result<()> {
+    let layout = config.format.layout();
+    let picture_decoder = PictureDecoder::new(layout);
+    let mut repair = config.repair.then(|| Repair::new(layout));
+    let gap = 4 * u64::from(layout.ofdm_msps) * 1_000_000 / layout.fps as u64;
+    let mut previous_frame = None;
+    let mut pixels = vec![0; layout.frame_bytes()];
+    let mut cells = Vec::with_capacity(layout.picture_cells());
+    let mut frame_id = u64::MAX;
+    let mut latencies = Latencies::new();
+    let mut report_at = Instant::now() + Duration::from_secs(1);
+    let report = |latencies: &mut Latencies, repair: &Option<Repair>| {
+        let (locked, evm, drops) = *status.lock().unwrap();
+        latencies.report(locked, evm, drops);
+        if let Some(repair) = repair {
+            let stats = repair.stats;
+            eprintln!(
+                "repair trusted={} partial={} erased={} capped={} motion={:.1},{:.1} zoom={:.4}",
+                stats.trusted,
+                stats.partial,
+                stats.erased,
+                stats.capped,
+                stats.model.x,
+                stats.model.y,
+                stats.model.zoom
+            );
+        }
+    };
+    for update in updates {
+        if update.frame != frame_id {
+            frame_id = update.frame;
+            cells.clear();
+        }
+        cells.truncate(update.offset);
+        cells.extend_from_slice(&update.cells);
+        let _ = spares.send(update.cells);
+        if repair.is_none() {
+            picture_decoder.decode_rows(&cells, &mut pixels, update.rows);
+        }
+        if let Some(completed) = update.completed {
+            if let (Some(repair), Some(uncertainty)) = (&mut repair, &completed.uncertainty) {
+                let first = completed.first_sample;
+                if previous_frame.is_some_and(|previous: u64| first.saturating_sub(previous) > gap)
+                {
+                    repair.reset();
+                }
+                previous_frame = Some(first);
+                repair.process(&cells, uncertainty, &mut pixels);
+            }
+            let decoded = Instant::now();
+            let mut frame = Frame {
+                pixels: &mut pixels,
+                layout,
+                first_input: completed.first_input,
+                last_input: completed.last_input,
+            };
+            processor.process(&mut frame);
+            let processed = Instant::now();
+            output.write_all(&frame.pixels[..frame.layout.frame_bytes()])?;
+            let done = Instant::now();
+            latencies.record([
+                done - frame.first_input,
+                decoded - frame.last_input,
+                processed - decoded,
+                done - processed,
+                done - frame.last_input,
+            ]);
+        }
         let now = Instant::now();
         if now >= report_at {
-            let (locked, evm, drops) = demodulator.status();
-            latencies.report(locked, evm, drops);
-            if let Some(repair) = &repair {
-                let stats = repair.stats;
-                eprintln!(
-                    "repair trusted={} partial={} erased={} capped={} motion={:.1},{:.1} zoom={:.4}",
-                    stats.trusted,
-                    stats.partial,
-                    stats.erased,
-                    stats.capped,
-                    stats.model.x,
-                    stats.model.y,
-                    stats.model.zoom
-                );
-            }
+            report(&mut latencies, &repair);
             report_at = now + Duration::from_secs(1);
         }
     }
     output.flush()?;
-    let (locked, evm, drops) = demodulator.status();
-    latencies.report(locked, evm, drops);
+    report(&mut latencies, &repair);
     if latencies.frames == 0 {
         return Err(io::Error::other("no HDZero frames decoded"));
     }

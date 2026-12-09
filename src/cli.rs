@@ -13,7 +13,7 @@ pub const USAGE: &str = "Usage:
                    [--scene card|flight] [--picture FRAMES.rgbx] [--truth SENT.rgbx]
   hdzero-vrx score SENT.rgbx DECODED.rgbx [WIDTHxHEIGHT] [--aligned MATCHED.rgbx]
   hdzero-vrx dataset FRAMES.rgbx OUTPUT_DIR [--snr DB] [--fades PER_SECOND] [--seed N]
-                     [--antennas N] [--echoes N]
+                     [--antennas N] [--echoes N] [--swing DB]
 
 Replay and stream also accept --msps 20|40 and --offset-hz HZ.
 Replay and stream write raw RGBX to stdout.
@@ -95,6 +95,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
                 seed: 1,
                 antennas: 0,
                 echoes: 0,
+                swing_db: 0.0,
             };
             while let Some(name) = args.next() {
                 let value = args
@@ -110,6 +111,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
                         config.antennas = value.parse().map_err(|_| invalid())?;
                     }
                     Some("--echoes") => config.echoes = value.parse().map_err(|_| invalid())?,
+                    Some("--swing") => config.swing_db = value.parse().map_err(|_| invalid())?,
                     _ => return Err(format!("unknown option {}", name.to_string_lossy())),
                 }
             }

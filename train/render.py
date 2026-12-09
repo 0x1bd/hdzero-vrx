@@ -16,6 +16,7 @@ def main():
     parser.add_argument("--model", default=os.path.expanduser("~/hdzero-data/models/unet48.pt"))
     parser.add_argument("--arch", default="unet:48")
     parser.add_argument("--label", default="")
+    parser.add_argument("--source", default="")
     arguments = parser.parse_args()
     device = "cuda"
     model = build(arguments.arch).to(device)
@@ -33,8 +34,13 @@ def main():
          "-pix_fmt", "yuv420p", arguments.output],
         stdin=subprocess.PIPE,
     )
+    source = None
+    if arguments.source:
+        source = np.memmap(arguments.source, np.uint8, "r").reshape(-1, HEIGHT, WIDTH, 4)[..., :3]
     rows = []
     previous = None
+    shown = None
+    frozen = 0
     with torch.no_grad(), torch.autocast("cuda", torch.float16):
         for step in range(len(sequence)):
             received = to_tensor(sequence.received[step:step + 1], device)
@@ -42,16 +48,24 @@ def main():
             risk = risk_features(torch.from_numpy(np.ascontiguousarray(sequence.risk[step:step + 1])).to(device))
             if previous is None or sequence.index[step] != sequence.index[step - 1] + 1:
                 previous = received
+                if source is not None and shown is not None:
+                    for missing in range(int(sequence.index[step - 1]) + 1, int(sequence.index[step])):
+                        encoder.stdin.write(np.concatenate([*shown, source[missing % len(source)]], 1).tobytes())
+                        frozen += 1
             output = model(received, risk, previous).float().clamp(0, 1)
             previous = output
             rows.append((metrics(received, truth), metrics(output, truth)))
             picture = (output[0].permute(1, 2, 0) * 255.0 + 0.5).byte().cpu().numpy()
+            shown = (np.asarray(sequence.received[step]), picture)
             frame = np.concatenate([sequence.received[step], picture, sequence.truth[step]], 1)
             encoder.stdin.write(frame.tobytes())
     encoder.stdin.close()
     encoder.wait()
     before, after = np.mean([row[0] for row in rows], 0), np.mean([row[1] for row in rows], 0)
-    print(f"{arguments.label}: psnr {before[0]:.2f} -> {after[0]:.2f} broken {100 * before[1]:.1f}% -> {100 * after[1]:.1f}%")
+    print(
+        f"{arguments.label}: psnr {before[0]:.2f} -> {after[0]:.2f} broken {100 * before[1]:.1f}% -> {100 * after[1]:.1f}%"
+        f" frozen {frozen} of {frozen + len(rows)} frames"
+    )
 
 
 if __name__ == "__main__":

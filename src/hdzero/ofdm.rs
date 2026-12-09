@@ -24,6 +24,7 @@ const LOUD: f32 = 1.08;
 const LONG_EVERY: u64 = 7;
 const PILOT_RATE: f32 = 0.15;
 const HOLD: usize = 512;
+const MAX_ANTENNAS: usize = 8;
 const FRAME_SYMBOLS: usize = 426;
 const FIRST_PICTURE_SYMBOL: usize = 19;
 const ODD_SYMBOL: usize = 23;
@@ -38,6 +39,7 @@ struct DataCarrier {
 }
 
 pub struct PictureUpdate<'a> {
+    pub frame: u64,
     pub rows: Range<usize>,
     pub completed: Option<(u64, u64)>,
     pub uncertainty: Option<&'a [CellQuality]>,
@@ -106,6 +108,10 @@ impl Demodulator {
     }
 
     pub fn with_antennas(layout: Layout, measure_uncertainty: bool, count: usize) -> Self {
+        assert!(
+            (1..=MAX_ANTENNAS).contains(&count),
+            "1 to {MAX_ANTENNAS} antennas"
+        );
         let fft = FftPlanner::new().plan_fft_forward(N);
         let most = DATA_CARRIERS
             .iter()
@@ -478,6 +484,10 @@ impl Demodulator {
         let mut raw = 0.0;
         let mut inner = 0;
         let threshold = 0.67 * self.power.sqrt();
+        let mut inverse_noise = [0.0f32; MAX_ANTENNAS];
+        for (inverse, antenna) in inverse_noise.iter_mut().zip(&self.antennas) {
+            *inverse = (0.5 * antenna.noise).max(1e-12).recip();
+        }
         for ((point, variance), carrier) in equalized
             .iter_mut()
             .zip(noise_variance.iter_mut())
@@ -485,18 +495,17 @@ impl Demodulator {
         {
             let mut sum = Complex32::ZERO;
             let mut weight = 0.0;
-            for antenna in &self.antennas {
+            for (antenna, &inverse_noise) in self.antennas.iter().zip(&inverse_noise) {
                 let low = antenna.pilots[carrier.pilot];
                 let gain = low + carrier.fraction * (antenna.pilots[carrier.pilot + 1] - low);
                 let received = antenna.bins[carrier.bin];
                 raw += received.norm_sqr();
-                let inverse_noise = (0.5 * antenna.noise).max(1e-12).recip();
                 sum += received * carrier.window * gain.conj() * inverse_noise;
                 weight += gain.norm_sqr() * inverse_noise;
             }
-            let weight = weight.max(1e-12);
-            *point = sum / weight;
-            *variance = weight.recip();
+            let inverse = weight.max(1e-12).recip();
+            *point = sum * inverse;
+            *variance = inverse;
             power += point.norm_sqr();
             inner += usize::from((point.re.abs() < threshold) & (point.im.abs() < threshold));
         }
@@ -640,6 +649,7 @@ impl Demodulator {
                 return on_picture(
                     &self.cells,
                     PictureUpdate {
+                        frame: frame.symbol,
                         rows,
                         completed: None,
                         uncertainty: None,
@@ -650,6 +660,7 @@ impl Demodulator {
         }
 
         let rows = frame.rows..row_count;
+        let id = frame.symbol;
         let completed = Some((frame.first_sample, end));
         let noise = 2 * frame.noise > frame.symbols;
         self.frame = None;
@@ -662,6 +673,7 @@ impl Demodulator {
         on_picture(
             &self.cells,
             PictureUpdate {
+                frame: id,
                 rows,
                 completed,
                 uncertainty: self.measure_uncertainty.then_some(&self.uncertainty),

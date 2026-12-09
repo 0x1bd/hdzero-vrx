@@ -12,6 +12,7 @@ pub mod tx;
 
 pub use ofdm::Demodulator;
 pub use picture::PictureDecoder;
+pub use quality::CellQuality;
 pub use repair::{Repair, risk_map};
 pub use resampler::Resampler;
 

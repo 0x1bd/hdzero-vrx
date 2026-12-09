@@ -51,6 +51,7 @@ pub struct Echo {
 #[derive(Clone)]
 pub struct Antenna {
     pub snr_db: f64,
+    pub swing_db: f64,
     pub fades: Vec<Fade>,
     pub echoes: Vec<Echo>,
     pub seed: u64,
@@ -63,6 +64,7 @@ struct Channel {
     scale: f64,
     fade: usize,
     gain: f64,
+    swing: [f64; 3],
     turns: Vec<(f64, f64)>,
     history: [(f64, f64); LONGEST_ECHO + 1],
 }
@@ -94,6 +96,7 @@ pub fn random_antennas(
     (0..count as u64)
         .map(|antenna| Antenna {
             snr_db,
+            swing_db: 0.0,
             fades: random_fades(
                 seed.wrapping_add(7919 * antenna),
                 seconds,
@@ -195,6 +198,7 @@ impl<S: FnMut(u64, &mut Picture) -> io::Result<()>> Transmitter<S> {
         let antennas = if options.antennas.is_empty() {
             vec![Antenna {
                 snr_db: options.snr_db,
+                swing_db: 0.0,
                 fades: options.fades.clone(),
                 echoes: Vec::new(),
                 seed: options.seed,
@@ -213,6 +217,10 @@ impl<S: FnMut(u64, &mut Picture) -> io::Result<()>> Transmitter<S> {
                     .recip(),
                 fade: 0,
                 gain: 1.0,
+                swing: {
+                    let mut rng = Rng::new(antenna.seed ^ 0x5714_6e3d);
+                    std::array::from_fn(|_| TAU * rng.uniform())
+                },
                 turns: vec![(0.0, 0.0); antenna.echoes.len()],
                 history: [(0.0, 0.0); LONGEST_ECHO + 1],
                 antenna,
@@ -403,6 +411,14 @@ impl Channel {
                 1.0 - (1.0 - fade.depth) * shape
             }
         } * self.scale;
+        if self.antenna.swing_db != 0.0 {
+            let level = [(0.5, 7.0), (0.3, 2.9), (0.2, 1.3)]
+                .iter()
+                .zip(self.swing)
+                .map(|(&(weight, period), phase)| weight * (TAU * t / period + phase).sin())
+                .sum::<f64>();
+            self.gain *= 10f64.powf(level * self.antenna.swing_db / 20.0);
+        }
         for (turn, echo) in self.turns.iter_mut().zip(&self.antenna.echoes) {
             let angle = echo.phase + TAU * echo.doppler_hz * t;
             *turn = (
