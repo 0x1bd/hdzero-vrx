@@ -1,6 +1,8 @@
 use std::f32::consts::TAU;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::thread;
 
 use rustfft::{Fft, FftPlanner, num_complex::Complex32};
 
@@ -31,6 +33,7 @@ const ODD_SYMBOL: usize = 23;
 const FLY_MAX: usize = 30;
 const STALE_RUN: u8 = 32;
 
+#[derive(Clone)]
 struct DataCarrier {
     bin: usize,
     pilot: usize,
@@ -61,12 +64,66 @@ struct Antenna {
     tracked: Option<[Complex32; PILOTS.len()]>,
     pilots: [Complex32; PILOTS.len()],
     noise: f32,
+    rotation: Vec<Complex32>,
+    fft_scratch: Vec<Complex32>,
+    received_re: Vec<f32>,
+    received_im: Vec<f32>,
+    gain_re: Vec<f32>,
+    gain_im: Vec<f32>,
+    partials: Vec<Partial>,
+}
+
+#[derive(Default)]
+struct Partial {
+    sum_re: Vec<f32>,
+    sum_im: Vec<f32>,
+    weight: Vec<f32>,
+    raw: f32,
+}
+
+#[derive(Default)]
+struct Combiner {
+    sum_re: Vec<f32>,
+    sum_im: Vec<f32>,
+    weight: Vec<f32>,
+}
+
+#[derive(Clone)]
+struct Job {
+    end: u64,
+    at: usize,
+    expected: usize,
+    cfo: f32,
+    symbol: u64,
+    score: f32,
+    phase: Option<usize>,
+}
+
+type Work = (Box<Antenna>, Vec<Option<Job>>);
+
+struct Helper {
+    work: SyncSender<Work>,
+    done: Receiver<Work>,
+    jobs: Vec<Option<Job>>,
+    spare: Option<Box<Antenna>>,
+}
+
+struct Shared<'a> {
+    fft: &'a dyn Fft<f32>,
+    carriers: &'a [Vec<DataCarrier>; 4],
+    windows: [Complex32; PILOTS.len()],
 }
 
 pub struct Demodulator {
     fft: Arc<dyn Fft<f32>>,
-    fft_scratch: Vec<Complex32>,
-    antennas: Vec<Antenna>,
+    combiner: Combiner,
+    jobs: Vec<Option<Job>>,
+    helpers: Vec<Helper>,
+    flying: bool,
+    flying_jobs: Vec<Option<Job>>,
+    ready: Vec<Option<Job>>,
+    ready_partials: Vec<Vec<Partial>>,
+    antennas: Vec<Box<Antenna>>,
     pilot_windows: [Complex32; PILOTS.len()],
     carriers: [Vec<DataCarrier>; 4],
     equalized: Vec<Complex32>,
@@ -118,37 +175,47 @@ impl Demodulator {
             .map(|carriers| carriers.len())
             .max()
             .unwrap();
+        let pilot_windows = PILOTS.map(window);
+        let carriers: [Vec<DataCarrier>; 4] = std::array::from_fn(|phase| {
+            DATA_CARRIERS[phase]
+                .iter()
+                .map(|&k| {
+                    let right = PILOTS
+                        .partition_point(|&pilot| pilot < k)
+                        .clamp(1, PILOTS.len() - 1);
+                    let pilot = right - 1;
+                    DataCarrier {
+                        bin: bin(k),
+                        pilot,
+                        fraction: (k - PILOTS[pilot]) as f32
+                            / (PILOTS[right] - PILOTS[pilot]) as f32,
+                        window: window(k),
+                    }
+                })
+                .collect()
+        });
         Self {
-            fft_scratch: vec![Complex32::ZERO; fft.get_inplace_scratch_len()],
-            fft,
-            antennas: (0..count.max(1))
-                .map(|_| Antenna {
-                    samples: Vec::with_capacity(2 * ACQUIRE_SAMPLES),
-                    bins: [Complex32::ZERO; N],
-                    tracked: None,
-                    pilots: [Complex32::ZERO; PILOTS.len()],
-                    noise: 0.0,
+            antennas: (0..count)
+                .map(|_| {
+                    Box::new(Antenna::new(
+                        2 * ACQUIRE_SAMPLES,
+                        fft.get_inplace_scratch_len(),
+                        most,
+                    ))
                 })
                 .collect(),
-            pilot_windows: PILOTS.map(window),
-            carriers: std::array::from_fn(|phase| {
-                DATA_CARRIERS[phase]
-                    .iter()
-                    .map(|&k| {
-                        let right = PILOTS
-                            .partition_point(|&pilot| pilot < k)
-                            .clamp(1, PILOTS.len() - 1);
-                        let pilot = right - 1;
-                        DataCarrier {
-                            bin: bin(k),
-                            pilot,
-                            fraction: (k - PILOTS[pilot]) as f32
-                                / (PILOTS[right] - PILOTS[pilot]) as f32,
-                            window: window(k),
-                        }
-                    })
-                    .collect()
-            }),
+            helpers: (0..if count > 1 { count } else { 0 })
+                .map(|_| Helper::spawn(fft.clone(), carriers.clone(), pilot_windows))
+                .collect(),
+            fft,
+            combiner: Combiner::default(),
+            jobs: Vec::new(),
+            flying: false,
+            flying_jobs: Vec::new(),
+            ready: Vec::new(),
+            ready_partials: (0..count).map(|_| Vec::new()).collect(),
+            pilot_windows,
+            carriers,
             equalized: vec![Complex32::ZERO; most],
             carrier_bands: DATA_CARRIERS.map(|carriers| {
                 let mut bands = Vec::new();
@@ -204,14 +271,26 @@ impl Demodulator {
         mut on_picture: impl FnMut(&[u8], PictureUpdate<'_>) -> bool,
     ) {
         assert_eq!(streams.len(), self.antennas.len(), "one stream per antenna");
+        self.collect();
+        if self.cursor >= ACQUIRE_SAMPLES {
+            let consumed = self.cursor - 3;
+            for antenna in &mut self.antennas {
+                antenna.samples.copy_within(consumed.., 0);
+                antenna.samples.truncate(antenna.samples.len() - consumed);
+            }
+            self.cursor -= consumed;
+            self.sample_base += consumed as u64;
+        }
         for (antenna, samples) in self.antennas.iter_mut().zip(streams) {
             antenna.samples.extend_from_slice(samples);
         }
+        let mut jobs = std::mem::take(&mut self.jobs);
+        let mut open = true;
         loop {
             let length = self.length();
-            let ready = length - self.cursor;
             if self.timing.is_none() {
-                if ready < ACQUIRE_SAMPLES {
+                open = self.drain(&mut jobs, &mut on_picture);
+                if !open || length - self.cursor < ACQUIRE_SAMPLES {
                     break;
                 }
                 if !self.acquire() {
@@ -222,20 +301,27 @@ impl Demodulator {
             if length - self.cursor < T + 3 {
                 break;
             }
-            if !self.symbol(&mut on_picture) {
-                break;
+            match self.step() {
+                Some(job) if job.phase.is_none() => {
+                    open = self.drain(&mut jobs, &mut on_picture);
+                    if !open {
+                        break;
+                    }
+                    self.detect(&job);
+                }
+                step => jobs.push(step),
             }
         }
-
-        if self.cursor >= ACQUIRE_SAMPLES {
-            let consumed = self.cursor - 3;
-            for antenna in &mut self.antennas {
-                antenna.samples.copy_within(consumed.., 0);
-                antenna.samples.truncate(antenna.samples.len() - consumed);
+        if open {
+            if self.helpers.is_empty() {
+                self.drain(&mut jobs, &mut on_picture);
+            } else {
+                self.dispatch(&mut jobs);
+                self.finish_ready(&mut on_picture);
             }
-            self.cursor -= consumed;
-            self.sample_base += consumed as u64;
         }
+        jobs.clear();
+        self.jobs = jobs;
     }
 
     fn length(&self) -> usize {
@@ -257,26 +343,8 @@ impl Demodulator {
     }
 
     fn transform(&mut self, start: usize, cfo: f32) {
-        let increment = Complex32::from_polar(1.0, -cfo);
-        let mut oscillator = [Complex32::ONE; 8];
-        for i in 1..8 {
-            oscillator[i] = oscillator[i - 1] * increment;
-        }
-        let advance = oscillator[7] * increment;
         for antenna in &mut self.antennas {
-            let mut phases = oscillator;
-            for (out, samples) in antenna
-                .bins
-                .chunks_exact_mut(8)
-                .zip(antenna.samples[start..start + N].chunks_exact(8))
-            {
-                for ((out, sample), phase) in out.iter_mut().zip(samples).zip(&mut phases) {
-                    *out = *sample * *phase;
-                    *phase *= advance;
-                }
-            }
-            self.fft
-                .process_with_scratch(&mut antenna.bins, &mut self.fft_scratch);
+            antenna.transform(start, cfo, &*self.fft);
         }
     }
 
@@ -360,20 +428,6 @@ impl Demodulator {
         true
     }
 
-    fn measure_noise(&mut self) {
-        for antenna in &mut self.antennas {
-            let sample = (-8i16..=3)
-                .map(|k| antenna.bins[bin(k)].norm_sqr())
-                .sum::<f32>()
-                / 12.0;
-            antenna.noise = if antenna.noise == 0.0 {
-                sample
-            } else {
-                0.98 * antenna.noise + 0.02 * sample
-            };
-        }
-    }
-
     fn align_prefix(&self, center: usize) -> (usize, Complex32, f32) {
         let start = center.saturating_sub(2);
         let end = center + 2;
@@ -411,7 +465,7 @@ impl Demodulator {
         best
     }
 
-    fn symbol(&mut self, on_picture: &mut impl FnMut(&[u8], PictureUpdate<'_>) -> bool) -> bool {
+    fn step(&mut self) -> Option<Job> {
         let mut timing = self.timing.take().unwrap();
         let expected = self.cursor;
         let (mut at, prefix, score) = self.align_prefix(self.cursor);
@@ -422,89 +476,167 @@ impl Demodulator {
         if score < 0.42 {
             timing.invalid += 1;
             if timing.invalid >= HOLD {
-                self.dropped += u64::from(self.frame.take().is_some());
-                return true;
+                return None;
             }
         } else {
             timing.invalid = 0;
             let error = prefix.arg() - timing.cfo * N as f32;
             timing.cfo += 0.04 * ((error + TAU / 2.0).rem_euclid(TAU) - TAU / 2.0) / N as f32;
         }
-        self.transform(at + CP - BACK, timing.cfo);
         let symbol = timing.symbol;
         timing.symbol += 1;
-        let phase = if let Some(offset) = timing.phase {
-            (offset + 4 - symbol as usize % 4) % 4
-        } else {
-            let observed = (0..4)
-                .map(|phase| {
-                    let mut powers = [0.0; 28];
-                    for (value, k) in powers
-                        .iter_mut()
-                        .zip((-444 + 8 * phase as i16..=444).step_by(32))
-                    {
-                        *value = self
-                            .antennas
-                            .iter()
-                            .map(|antenna| antenna.bins[bin(k)].norm_sqr())
-                            .sum();
-                    }
-                    (phase, *powers.select_nth_unstable_by(14, f32::total_cmp).1)
-                })
-                .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                .unwrap()
-                .0;
-            timing.phase_votes[(observed + symbol as usize) % 4] += 1;
-            if symbol == 63 {
-                timing.phase = timing
-                    .phase_votes
-                    .iter()
-                    .enumerate()
-                    .max_by_key(|(_, count)| *count)
-                    .map(|(index, _)| index);
-            }
-            self.timing = Some(timing);
-            return true;
+        let job = Job {
+            end: self.sample_base + (at + T) as u64,
+            at,
+            expected,
+            cfo: timing.cfo,
+            symbol,
+            score,
+            phase: timing
+                .phase
+                .map(|offset| (offset + 4 - symbol as usize % 4) % 4),
         };
-        let windows = self.pilot_windows;
-        for antenna in &mut self.antennas {
-            let observed: [Complex32; PILOTS.len()] = std::array::from_fn(|i| {
-                antenna.bins[bin(PILOTS[i])] * windows[i] * f32::from(PILOT_SIGNS[i])
-            });
-            antenna.pilots =
-                track_pilots(&mut antenna.tracked, &observed, at as f32 - expected as f32);
-        }
         self.timing = Some(timing);
-        self.measure_noise();
+        Some(job)
+    }
 
+    fn detect(&mut self, job: &Job) {
+        self.transform(job.at + CP - BACK, job.cfo);
+        let symbol = job.symbol;
+        let observed = (0..4)
+            .map(|phase| {
+                let mut powers = [0.0; 28];
+                for (value, k) in powers
+                    .iter_mut()
+                    .zip((-444 + 8 * phase as i16..=444).step_by(32))
+                {
+                    *value = self
+                        .antennas
+                        .iter()
+                        .map(|antenna| antenna.bins[bin(k)].norm_sqr())
+                        .sum();
+                }
+                (phase, *powers.select_nth_unstable_by(14, f32::total_cmp).1)
+            })
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .unwrap()
+            .0;
+        let timing = self.timing.as_mut().unwrap();
+        timing.phase_votes[(observed + symbol as usize) % 4] += 1;
+        if symbol == 63 {
+            timing.phase = timing
+                .phase_votes
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, count)| *count)
+                .map(|(index, _)| index);
+        }
+    }
+
+    fn drain(
+        &mut self,
+        jobs: &mut Vec<Option<Job>>,
+        on_picture: &mut impl FnMut(&[u8], PictureUpdate<'_>) -> bool,
+    ) -> bool {
+        let open = self.finish_ready(on_picture);
+        if !open || jobs.is_empty() {
+            jobs.clear();
+            return open;
+        }
+        if self.helpers.is_empty() {
+            let shared = Shared {
+                fft: &*self.fft,
+                carriers: &self.carriers,
+                windows: self.pilot_windows,
+            };
+            self.antennas[0].run(jobs, &shared);
+            std::mem::swap(&mut self.antennas[0].partials, &mut self.ready_partials[0]);
+            std::mem::swap(&mut self.ready, jobs);
+        } else {
+            self.dispatch(jobs);
+            self.collect();
+        }
+        self.finish_ready(on_picture)
+    }
+
+    fn dispatch(&mut self, jobs: &mut Vec<Option<Job>>) {
+        if jobs.is_empty() {
+            return;
+        }
+        for (helper, slot) in self.helpers.iter_mut().zip(&mut self.antennas) {
+            let mut copy = std::mem::take(&mut helper.jobs);
+            copy.clone_from(jobs);
+            let antenna = std::mem::replace(slot, helper.spare.take().unwrap());
+            helper
+                .work
+                .send((antenna, copy))
+                .expect("antenna helper stopped");
+        }
+        std::mem::swap(&mut self.flying_jobs, jobs);
+        jobs.clear();
+        self.flying = true;
+    }
+
+    fn collect(&mut self) {
+        if !self.flying {
+            return;
+        }
+        self.flying = false;
+        for ((helper, slot), partials) in self
+            .helpers
+            .iter_mut()
+            .zip(&mut self.antennas)
+            .zip(&mut self.ready_partials)
+        {
+            let (mut antenna, copy) = helper.done.recv().expect("antenna helper stopped");
+            std::mem::swap(&mut antenna.partials, partials);
+            helper.spare = Some(std::mem::replace(slot, antenna));
+            helper.jobs = copy;
+        }
+        std::mem::swap(&mut self.ready, &mut self.flying_jobs);
+        self.flying_jobs.clear();
+    }
+
+    fn finish_ready(
+        &mut self,
+        on_picture: &mut impl FnMut(&[u8], PictureUpdate<'_>) -> bool,
+    ) -> bool {
+        let mut ready = std::mem::take(&mut self.ready);
+        let mut open = true;
+        for (index, job) in ready.drain(..).enumerate() {
+            match job {
+                None => self.dropped += u64::from(self.frame.take().is_some()),
+                Some(job) if open => open = self.finish(index, &job, on_picture),
+                Some(_) => {}
+            }
+        }
+        self.ready = ready;
+        open
+    }
+
+    fn finish(
+        &mut self,
+        index: usize,
+        job: &Job,
+        on_picture: &mut impl FnMut(&[u8], PictureUpdate<'_>) -> bool,
+    ) -> bool {
+        let (score, symbol) = (job.score, job.symbol);
+        let phase = job.phase.unwrap();
+        let raw = self.combiner.total(&self.ready_partials, index);
         let carriers = &self.carriers[phase];
         let equalized = &mut self.equalized[..carriers.len()];
         let noise_variance = &mut self.noise_variance[..carriers.len()];
-        let mut power = 0.0;
-        let mut raw = 0.0;
-        let mut inner = 0;
         let threshold = 0.67 * self.power.sqrt();
-        let mut inverse_noise = [0.0f32; MAX_ANTENNAS];
-        for (inverse, antenna) in inverse_noise.iter_mut().zip(&self.antennas) {
-            *inverse = (0.5 * antenna.noise).max(1e-12).recip();
-        }
-        for ((point, variance), carrier) in equalized
+        let mut power = 0.0;
+        let mut inner = 0;
+        for (((point, variance), (&sum_re, &sum_im)), &weight) in equalized
             .iter_mut()
             .zip(noise_variance.iter_mut())
-            .zip(carriers)
+            .zip(self.combiner.sum_re.iter().zip(&self.combiner.sum_im))
+            .zip(&self.combiner.weight)
         {
-            let mut sum = Complex32::ZERO;
-            let mut weight = 0.0;
-            for (antenna, &inverse_noise) in self.antennas.iter().zip(&inverse_noise) {
-                let low = antenna.pilots[carrier.pilot];
-                let gain = low + carrier.fraction * (antenna.pilots[carrier.pilot + 1] - low);
-                let received = antenna.bins[carrier.bin];
-                raw += received.norm_sqr();
-                sum += received * carrier.window * gain.conj() * inverse_noise;
-                weight += gain.norm_sqr() * inverse_noise;
-            }
             let inverse = weight.max(1e-12).recip();
-            *point = sum * inverse;
+            *point = Complex32::new(sum_re * inverse, sum_im * inverse);
             *variance = inverse;
             power += point.norm_sqr();
             inner += usize::from((point.re.abs() < threshold) & (point.im.abs() < threshold));
@@ -547,7 +679,7 @@ impl Demodulator {
         if self.special_run > STALE_RUN {
             self.picture_power = 0.0;
         }
-        let end = self.sample_base + (at + T) as u64;
+        let end = job.end;
         let start = (self.special_run == 13 && symbol >= 15)
             .then(|| {
                 header_start(
@@ -770,6 +902,187 @@ fn next_cycle(cycle: Option<u8>, gap: u64) -> Option<u8> {
         }
     }
     (gap == FRAME_SYMBOLS as u64 + 1).then_some(0)
+}
+
+impl Combiner {
+    fn total(&mut self, partials: &[Vec<Partial>], index: usize) -> f32 {
+        let first = &partials[0][index];
+        self.sum_re.clone_from(&first.sum_re);
+        self.sum_im.clone_from(&first.sum_im);
+        self.weight.clone_from(&first.weight);
+        let mut raw = first.raw;
+        for partials in &partials[1..] {
+            let partial = &partials[index];
+            for (total, value) in self.sum_re.iter_mut().zip(&partial.sum_re) {
+                *total += value;
+            }
+            for (total, value) in self.sum_im.iter_mut().zip(&partial.sum_im) {
+                *total += value;
+            }
+            for (total, value) in self.weight.iter_mut().zip(&partial.weight) {
+                *total += value;
+            }
+            raw += partial.raw;
+        }
+        raw
+    }
+}
+
+impl Helper {
+    fn spawn(
+        fft: Arc<dyn Fft<f32>>,
+        carriers: [Vec<DataCarrier>; 4],
+        windows: [Complex32; PILOTS.len()],
+    ) -> Self {
+        let (work, inbox) = sync_channel::<Work>(1);
+        let (outbox, done) = sync_channel::<Work>(1);
+        thread::spawn(move || {
+            let shared = Shared {
+                fft: &*fft,
+                carriers: &carriers,
+                windows,
+            };
+            for (mut antenna, jobs) in inbox {
+                antenna.run(&jobs, &shared);
+                if outbox.send((antenna, jobs)).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            work,
+            done,
+            jobs: Vec::new(),
+            spare: Some(Box::new(Antenna::new(0, 0, 0))),
+        }
+    }
+}
+
+impl Antenna {
+    fn new(samples: usize, scratch: usize, carriers: usize) -> Self {
+        Self {
+            samples: Vec::with_capacity(samples),
+            bins: [Complex32::ZERO; N],
+            tracked: None,
+            pilots: [Complex32::ZERO; PILOTS.len()],
+            noise: 0.0,
+            rotation: Vec::new(),
+            fft_scratch: vec![Complex32::ZERO; scratch],
+            received_re: Vec::with_capacity(carriers),
+            received_im: Vec::with_capacity(carriers),
+            gain_re: Vec::with_capacity(carriers),
+            gain_im: Vec::with_capacity(carriers),
+            partials: Vec::new(),
+        }
+    }
+
+    fn transform(&mut self, start: usize, cfo: f32, fft: &dyn Fft<f32>) {
+        let increment = Complex32::from_polar(1.0, -cfo);
+        let mut oscillator = [Complex32::ONE; 8];
+        for i in 1..8 {
+            oscillator[i] = oscillator[i - 1] * increment;
+        }
+        let advance = oscillator[7] * increment;
+        let mut phases = oscillator;
+        self.rotation.resize(N, Complex32::ZERO);
+        for rotation in self.rotation.chunks_exact_mut(8) {
+            for (rotation, phase) in rotation.iter_mut().zip(&mut phases) {
+                *rotation = *phase;
+                *phase *= advance;
+            }
+        }
+        for ((out, sample), rotation) in self
+            .bins
+            .iter_mut()
+            .zip(&self.samples[start..start + N])
+            .zip(&self.rotation)
+        {
+            *out = *sample * *rotation;
+        }
+        fft.process_with_scratch(&mut self.bins, &mut self.fft_scratch);
+    }
+
+    fn run(&mut self, jobs: &[Option<Job>], shared: &Shared<'_>) {
+        let mut partials = std::mem::take(&mut self.partials);
+        partials.resize_with(jobs.len(), Partial::default);
+        for (job, partial) in jobs.iter().zip(&mut partials) {
+            let Some(job) = job else {
+                continue;
+            };
+            self.transform(job.at + CP - BACK, job.cfo, shared.fft);
+            let observed: [Complex32; PILOTS.len()] = std::array::from_fn(|i| {
+                self.bins[bin(PILOTS[i])] * shared.windows[i] * f32::from(PILOT_SIGNS[i])
+            });
+            self.pilots = track_pilots(
+                &mut self.tracked,
+                &observed,
+                job.at as f32 - job.expected as f32,
+            );
+            let sample = (-8i16..=3)
+                .map(|k| self.bins[bin(k)].norm_sqr())
+                .sum::<f32>()
+                / 12.0;
+            self.noise = if self.noise == 0.0 {
+                sample
+            } else {
+                0.98 * self.noise + 0.02 * sample
+            };
+            self.combine(&shared.carriers[job.phase.unwrap()], partial);
+        }
+        self.partials = partials;
+    }
+
+    fn combine(&mut self, carriers: &[DataCarrier], partial: &mut Partial) {
+        let count = carriers.len();
+        self.received_re.resize(count, 0.0);
+        self.received_im.resize(count, 0.0);
+        self.gain_re.resize(count, 0.0);
+        self.gain_im.resize(count, 0.0);
+        for buffer in [
+            &mut partial.sum_re,
+            &mut partial.sum_im,
+            &mut partial.weight,
+        ] {
+            buffer.clear();
+            buffer.resize(count, 0.0);
+        }
+        let inverse_noise = (0.5 * self.noise).max(1e-12).recip();
+        let mut raw = 0.0;
+        for ((((received_re, received_im), gain_re), gain_im), carrier) in self
+            .received_re
+            .iter_mut()
+            .zip(&mut self.received_im)
+            .zip(&mut self.gain_re)
+            .zip(&mut self.gain_im)
+            .zip(carriers)
+        {
+            let low = self.pilots[carrier.pilot];
+            let gain = low + carrier.fraction * (self.pilots[carrier.pilot + 1] - low);
+            let received = self.bins[carrier.bin];
+            raw += received.norm_sqr();
+            let received = received * carrier.window;
+            *received_re = received.re;
+            *received_im = received.im;
+            *gain_re = gain.re;
+            *gain_im = gain.im;
+        }
+        for ((((((sum_re, sum_im), weight), &received_re), &received_im), &gain_re), &gain_im) in
+            partial
+                .sum_re
+                .iter_mut()
+                .zip(&mut partial.sum_im)
+                .zip(&mut partial.weight)
+                .zip(&self.received_re)
+                .zip(&self.received_im)
+                .zip(&self.gain_re)
+                .zip(&self.gain_im)
+        {
+            *sum_re += (received_re * gain_re + received_im * gain_im) * inverse_noise;
+            *sum_im += (received_im * gain_re - received_re * gain_im) * inverse_noise;
+            *weight += (gain_re * gain_re + gain_im * gain_im) * inverse_noise;
+        }
+        partial.raw = raw;
+    }
 }
 
 fn track_pilots(
