@@ -10,8 +10,8 @@ use rustfft::num_complex::Complex32;
 use crate::cli::Config;
 use crate::{Block, QUEUE, read_blocks, recorders, window};
 
-pub const WIDTH: usize = 720;
-pub const HEIGHT: usize = 576;
+pub use crate::picture::{HEIGHT, WIDTH};
+use crate::picture::{Picture, Pixel};
 const RATE: f64 = 20e6;
 const SEARCH_WIDTH: (f64, f64) = (3.5, 6.5);
 const LOCK_WINDOW: f64 = 30.0;
@@ -169,7 +169,9 @@ pub struct Decoder {
     sums: Vec<f64>,
     outliers: u32,
     surveyed: u64,
-    frame: Vec<u8>,
+    field: Vec<Pixel>,
+    picture: Picture,
+    bottom: bool,
     pub fields: u64,
 }
 
@@ -211,7 +213,9 @@ impl Decoder {
             sums: Vec::new(),
             outliers: 0,
             surveyed: 0,
-            frame: vec![0; WIDTH * HEIGHT * 4],
+            field: vec![[0.0; 3]; WIDTH * PAL.active_lines],
+            picture: Picture::new(),
+            bottom: false,
             fields: 0,
         }
     }
@@ -506,16 +510,19 @@ impl Decoder {
         {
             self.field_line += self.vertical;
         } else if self.vertical >= 2 {
+            let count = self.vertical;
             self.field_synced = true;
             self.vertical = 0;
             self.field_line = 0;
             if self.drawn {
                 self.drawn = false;
                 self.fields += 1;
-                if !emit(&self.frame) {
+                let lines = self.standard.active_lines;
+                if !emit(self.picture.process(&self.field, lines, self.bottom)) {
                     return false;
                 }
             }
+            self.bottom = count.is_multiple_of(2);
         }
         self.vertical = 0;
         self.field_line += 1;
@@ -588,8 +595,6 @@ impl Decoder {
         self.colour_line = Some(line);
         box_filter(&self.chroma, &mut self.smooth, length);
         box_filter(&self.smooth, &mut self.chroma, length);
-        let row = line * HEIGHT / standard.active_lines;
-        let rows = (line + 1) * HEIGHT / standard.active_lines - row;
         let pixel_step = samples(standard.active_us) / WIDTH as f64;
         let origin = start + samples(standard.active_start_us);
         for x in 0..WIDTH {
@@ -613,20 +618,7 @@ impl Decoder {
             } else {
                 current
             };
-            let pixel = [
-                luma + 1.140 * v,
-                luma - 0.395 * u - 0.581 * v,
-                luma + 2.032 * u,
-            ];
-            let offset = (row * WIDTH + x) * 4;
-            for (out, value) in self.frame[offset..offset + 3].iter_mut().zip(pixel) {
-                *out = (value * 2.55).clamp(0.0, 255.0) as u8;
-            }
-        }
-        let (top, rest) = self.frame.split_at_mut((row + 1) * WIDTH * 4);
-        let source = &top[row * WIDTH * 4..];
-        for copy in rest.chunks_exact_mut(WIDTH * 4).take(rows - 1) {
-            copy.copy_from_slice(source);
+            self.field[line * WIDTH + x] = [luma, u, v];
         }
         self.drawn = true;
     }

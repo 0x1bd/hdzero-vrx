@@ -7,6 +7,7 @@ mod hdzero;
 mod latency;
 #[cfg(feature = "network")]
 mod network;
+mod picture;
 mod recording;
 mod score;
 mod soapy;
