@@ -42,6 +42,7 @@ const SCATTERED_SCALE: f32 = 0.75;
 const FIRST_TAP: i32 = -8;
 const TAPS: usize = 37;
 const PADDED_TAPS: usize = TAPS.next_multiple_of(8);
+const POINTS: usize = (GRID / 4).next_multiple_of(8);
 
 #[derive(Clone)]
 struct DataCarrier {
@@ -147,7 +148,7 @@ struct Shared<'a> {
     carriers: &'a [Vec<DataCarrier>; 4],
     scattered: &'a [Option<DataCarrier>],
     fit: &'a [f32],
-    basis: &'a [Complex32],
+    basis: &'a [f32],
     windows: [Complex32; PILOTS.len()],
 }
 
@@ -165,7 +166,7 @@ pub struct Demodulator {
     carriers: [Vec<DataCarrier>; 4],
     scattered: Vec<Option<DataCarrier>>,
     fit: Vec<f32>,
-    basis: Vec<Complex32>,
+    basis: Vec<f32>,
     equalized: Vec<Complex32>,
     carrier_bands: [Vec<usize>; 4],
     noise_variance: Vec<f32>,
@@ -225,9 +226,16 @@ impl Demodulator {
             })
             .collect();
         let fit = fit_matrix(&scattered);
-        let basis: Vec<Complex32> = (0..GRID)
-            .flat_map(|m| (0..TAPS).map(move |tap| model(grid_carrier(m), tap)))
-            .collect();
+        let mut basis = vec![0.0; 4 * TAPS * 2 * POINTS];
+        for (index, column) in basis.chunks_exact_mut(2 * POINTS).enumerate() {
+            let (phase, tap) = (index / TAPS, index % TAPS);
+            let (column_re, column_im) = column.split_at_mut(POINTS);
+            for (j, m) in (phase..GRID).step_by(4).enumerate() {
+                let value = model(grid_carrier(m), tap);
+                column_re[j] = value.re;
+                column_im[j] = value.im;
+            }
+        }
         Self {
             antennas: (0..count)
                 .map(|_| {
@@ -793,12 +801,20 @@ impl Demodulator {
         };
         if carries {
             let masks = DATA_MASKS[phase];
-            let mut error = 0.0;
-            for (&point, &mask) in equalized.iter().zip(masks) {
+            let first = self.cells.len();
+            self.cells.resize(first + masks.len(), 0);
+            let mut errors = [0.0f32; 8];
+            for (index, ((cell, &point), &mask)) in self.cells[first..]
+                .iter_mut()
+                .zip(equalized.iter())
+                .zip(masks)
+                .enumerate()
+            {
                 let (bits, squared) = decide(point * scale);
-                self.cells.push(bits ^ mask);
-                error += squared;
+                *cell = bits ^ mask;
+                errors[index % 8] += squared;
             }
+            let error: f32 = errors.iter().sum();
             self.evm = 0.98 * self.evm + 0.02 * error / masks.len() as f32;
             if self.measure_uncertainty {
                 if score < 0.42 {
@@ -984,7 +1000,7 @@ impl Helper {
         carriers: [Vec<DataCarrier>; 4],
         scattered: Vec<Option<DataCarrier>>,
         fit: Vec<f32>,
-        basis: Vec<Complex32>,
+        basis: Vec<f32>,
         windows: [Complex32; PILOTS.len()],
     ) -> Self {
         let (work, inbox) = sync_channel::<Work>(1);
@@ -1113,15 +1129,26 @@ impl Antenna {
                 estimate.age += 1.0;
             }
             self.fit(shared, observed);
-            for m in (phase..GRID).step_by(4) {
+            let mut references_re = [0.0f32; POINTS];
+            let mut references_im = [0.0f32; POINTS];
+            let columns = shared.basis[phase * TAPS * 2 * POINTS..].chunks_exact(2 * POINTS);
+            for (tap, column) in self.taps.iter().zip(columns) {
+                let (column_re, column_im) = column.split_at(POINTS);
+                for (((re, im), &a_re), &a_im) in references_re
+                    .iter_mut()
+                    .zip(&mut references_im)
+                    .zip(column_re)
+                    .zip(column_im)
+                {
+                    *re += a_re * tap.re - a_im * tap.im;
+                    *im += a_re * tap.im + a_im * tap.re;
+                }
+            }
+            for (j, m) in (phase..GRID).step_by(4).enumerate() {
                 let Some(point) = &shared.scattered[m] else {
                     continue;
                 };
-                let reference: Complex32 = shared.basis[m * TAPS..][..TAPS]
-                    .iter()
-                    .zip(&self.taps)
-                    .map(|(a, b)| a * b)
-                    .sum();
+                let reference = Complex32::new(references_re[j], references_im[j]);
                 let seen = self.bins[point.bin] * point.window * SCATTERED_SCALE;
                 let seen = if (seen * reference.conj()).re < 0.0 {
                     -seen
@@ -1192,7 +1219,6 @@ impl Antenna {
             &mut partial.sum_im,
             &mut partial.weight,
         ] {
-            buffer.clear();
             buffer.resize(count, 0.0);
         }
         let inverse_noise = (0.5 * self.noise).max(1e-12).recip();
@@ -1230,9 +1256,9 @@ impl Antenna {
                 .zip(&self.gain_re)
                 .zip(&self.gain_im)
         {
-            *sum_re += (received_re * gain_re + received_im * gain_im) * inverse_noise;
-            *sum_im += (received_im * gain_re - received_re * gain_im) * inverse_noise;
-            *weight += (gain_re * gain_re + gain_im * gain_im) * inverse_noise;
+            *sum_re = (received_re * gain_re + received_im * gain_im) * inverse_noise;
+            *sum_im = (received_im * gain_re - received_re * gain_im) * inverse_noise;
+            *weight = (gain_re * gain_re + gain_im * gain_im) * inverse_noise;
         }
         partial.raw = raw;
     }

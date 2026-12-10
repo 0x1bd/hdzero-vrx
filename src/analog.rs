@@ -2,6 +2,7 @@ use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::f64::consts::TAU;
 use std::io::{self, Read, Write};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel, sync_channel};
 use std::thread;
 
@@ -11,7 +12,7 @@ use crate::cli::Config;
 use crate::{Block, QUEUE, read_blocks, recorders, window};
 
 pub use crate::picture::{HEIGHT, WIDTH};
-use crate::picture::{Picture, Pixel};
+use crate::picture::{Picture, Planes, planes};
 const RATE: f64 = 20e6;
 const SEARCH_WIDTH: (f64, f64) = (3.5, 6.5);
 const LOCK_WINDOW: f64 = 30.0;
@@ -36,6 +37,7 @@ const VIDEO_TAPS: usize = 63;
 const CHROMA_CYCLES: f64 = 4.0;
 const FIELD_SLACK: usize = 12;
 const LEVEL_WINDOW: usize = 80_000;
+const LANES: usize = 8;
 
 struct Fir {
     taps: Vec<f32>,
@@ -57,10 +59,18 @@ impl Fir {
         output.resize(start + count, 0.0);
         for (tile, out) in output[start..].chunks_mut(1024).enumerate() {
             let from = tile * 1024;
-            for (k, &tap) in self.taps.iter().enumerate() {
-                for (y, &x) in out.iter_mut().zip(&self.buffer[from + k..]) {
-                    *y += tap * x;
+            let last = self.taps.len() - 1;
+            let half = last / 2;
+            for (k, &tap) in self.taps[..half].iter().enumerate() {
+                let early = &self.buffer[from + k..];
+                let late = &self.buffer[from + last - k..];
+                for ((y, &a), &b) in out.iter_mut().zip(early).zip(late) {
+                    *y += tap * (a + b);
                 }
+            }
+            let tap = self.taps[half];
+            for (y, &x) in out.iter_mut().zip(&self.buffer[from + half..]) {
+                *y += tap * x;
             }
         }
         self.buffer.drain(..count);
@@ -135,10 +145,9 @@ fn samples(us: f64) -> f64 {
     us * RATE / 1e6
 }
 
-pub struct Decoder {
+struct Front {
     decimate: bool,
     held: Option<f32>,
-    mixer: Complex32,
     step: Complex32,
     last: Complex32,
     previous: f32,
@@ -146,6 +155,10 @@ pub struct Decoder {
     lowpass: Fir,
     lowpass_hz: f64,
     raw: Vec<f32>,
+    strength: Vec<f32>,
+}
+
+pub struct Decoder {
     video: Vec<f32>,
     base: u64,
     cursor: u64,
@@ -169,20 +182,18 @@ pub struct Decoder {
     sums: Vec<f64>,
     outliers: u32,
     surveyed: u64,
-    field: Vec<Pixel>,
-    picture: Picture,
+    field: Planes,
     bottom: bool,
     pub fields: u64,
 }
 
-impl Decoder {
-    pub fn new(msps: u32, offset_hz: f64) -> Self {
+impl Front {
+    fn new(msps: u32, offset_hz: f64) -> Self {
         let input_rate = f64::from(msps) * 1e6;
         let step = -TAU * offset_hz / input_rate;
         Self {
             decimate: msps == 40,
             held: None,
-            mixer: Complex32::ONE,
             step: Complex32::from_polar(1.0, step as f32),
             last: Complex32::ONE,
             previous: 0.0,
@@ -190,6 +201,77 @@ impl Decoder {
             lowpass: Fir::new(NTSC.video_hz, RATE, VIDEO_TAPS),
             lowpass_hz: NTSC.video_hz,
             raw: Vec::new(),
+            strength: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, iq: &[Complex32], video_hz: f64, video: &mut Vec<f32>) {
+        if self.lowpass_hz != video_hz {
+            self.lowpass_hz = video_hz;
+            self.lowpass.taps = lowpass(self.lowpass_hz, RATE, VIDEO_TAPS);
+        }
+        let Some(&newest) = iq.last() else {
+            return;
+        };
+        self.raw.resize(iq.len(), 0.0);
+        self.strength.resize(iq.len(), 0.0);
+        self.raw[0] = discriminate(iq[0], self.last, self.step);
+        for ((raw, pair), step) in self.raw[1..]
+            .iter_mut()
+            .zip(iq.windows(2))
+            .zip(std::iter::repeat(self.step))
+        {
+            *raw = discriminate(pair[1], pair[0], step);
+        }
+        for (strength, z) in self.strength.iter_mut().zip(iq) {
+            *strength = z.norm_sqr();
+        }
+        self.last = newest;
+        if !self.decimate {
+            let mut previous = self.previous;
+            let mut power = self.power;
+            for (raw, &strength) in self.raw.iter_mut().zip(&self.strength) {
+                power += POWER_RATE * (strength - power);
+                if strength < CLICK * power {
+                    *raw = previous;
+                }
+                previous = *raw;
+            }
+            self.previous = previous;
+            self.power = power;
+            self.lowpass.run(self.raw.iter().copied(), video);
+            return;
+        }
+        let mut kept = 0;
+        for index in 0..self.raw.len() {
+            let strength = self.strength[index];
+            self.power += POWER_RATE * (strength - self.power);
+            let mut value = if strength < CLICK * self.power {
+                self.previous
+            } else {
+                self.raw[index]
+            };
+            if self.decimate {
+                match self.held.take() {
+                    None => {
+                        self.held = Some(value);
+                        continue;
+                    }
+                    Some(first) => value = 0.5 * (first + value),
+                }
+            }
+            self.previous = value;
+            self.raw[kept] = value;
+            kept += 1;
+        }
+        self.raw.truncate(kept);
+        self.lowpass.run(self.raw.iter().copied(), video);
+    }
+}
+
+impl Decoder {
+    pub fn new() -> Self {
+        Self {
             video: Vec::new(),
             base: 0,
             cursor: 0,
@@ -213,8 +295,7 @@ impl Decoder {
             sums: Vec::new(),
             outliers: 0,
             surveyed: 0,
-            field: vec![[0.0; 3]; WIDTH * PAL.active_lines],
-            picture: Picture::new(),
+            field: planes(WIDTH * PAL.active_lines),
             bottom: false,
             fields: 0,
         }
@@ -227,38 +308,8 @@ impl Decoder {
         }
     }
 
-    pub fn push(&mut self, iq: &[Complex32], mut emit: impl FnMut(&[u8]) -> bool) -> bool {
-        if self.lowpass_hz != self.standard.video_hz {
-            self.lowpass_hz = self.standard.video_hz;
-            self.lowpass.taps = lowpass(self.lowpass_hz, RATE, VIDEO_TAPS);
-        }
-        self.raw.clear();
-        for &sample in iq {
-            let z = sample * self.mixer;
-            self.mixer *= self.step;
-            let product = z * self.last.conj();
-            self.last = z;
-            let strength = z.norm_sqr();
-            self.power += POWER_RATE * (strength - self.power);
-            let mut value = if strength < CLICK * self.power {
-                self.previous
-            } else {
-                angle(product.im, product.re).clamp(-MAX_STEP, MAX_STEP)
-            };
-            if self.decimate {
-                match self.held.take() {
-                    None => {
-                        self.held = Some(value);
-                        continue;
-                    }
-                    Some(first) => value = 0.5 * (first + value),
-                }
-            }
-            self.previous = value;
-            self.raw.push(value);
-        }
-        self.mixer /= self.mixer.norm();
-        self.lowpass.run(self.raw.iter().copied(), &mut self.video);
+    fn push(&mut self, video: &[f32], mut emit: impl FnMut(&Planes, usize, bool) -> bool) -> bool {
+        self.video.extend_from_slice(video);
         let open = self.run(&mut emit);
         let keep = self
             .cursor
@@ -277,7 +328,7 @@ impl Decoder {
 
     fn at(&self, t: f64) -> f32 {
         let place = t - self.base as f64;
-        let index = place.floor() as usize;
+        let index = place as usize;
         let fraction = (place - index as f64) as f32;
         let a = self.video[index];
         a + fraction * (self.video[index + 1] - a)
@@ -294,20 +345,21 @@ impl Decoder {
         0.5 * (sync + blank)
     }
 
-    fn run(&mut self, emit: &mut impl FnMut(&[u8]) -> bool) -> bool {
+    fn run(&mut self, emit: &mut impl FnMut(&Planes, usize, bool) -> bool) -> bool {
         if self.next.is_none()
             && self.end() >= self.surveyed + LEVEL_WINDOW as u64
             && self.video.len() >= LEVEL_WINDOW
         {
             self.surveyed = self.end();
-            let mut sorted: Vec<f32> = self.video[self.video.len() - LEVEL_WINDOW..]
+            let mut sample: Vec<f32> = self.video[self.video.len() - LEVEL_WINDOW..]
                 .iter()
                 .step_by(4)
                 .copied()
                 .collect();
-            sorted.sort_unstable_by(f32::total_cmp);
-            let low = sorted[sorted.len() / 100];
-            let high = sorted[sorted.len() * 99 / 100];
+            let (low_at, high_at) = (sample.len() / 100, sample.len() * 99 / 100);
+            let (_, &mut low, above) = sample.select_nth_unstable_by(low_at, f32::total_cmp);
+            let (_, &mut high, _) =
+                above.select_nth_unstable_by(high_at - low_at - 1, f32::total_cmp);
             self.levels = Some((low, low + 0.29 * (high - low)));
             self.cursor = self.cursor.max(self.base + 1);
         }
@@ -473,7 +525,7 @@ impl Decoder {
         Some((from + best as u64) as f64)
     }
 
-    fn line(&mut self, start: f64, emit: &mut impl FnMut(&[u8]) -> bool) -> bool {
+    fn line(&mut self, start: f64, emit: &mut impl FnMut(&Planes, usize, bool) -> bool) -> bool {
         let sync = self.mean(start + samples(1.0), start + samples(4.0));
         let blank = self.mean(start + samples(8.1), start + samples(9.0));
         if let Some((old_sync, old_blank)) = &mut self.levels {
@@ -518,7 +570,7 @@ impl Decoder {
                 self.drawn = false;
                 self.fields += 1;
                 let lines = self.standard.active_lines;
-                if !emit(self.picture.process(&self.field, lines, self.bottom)) {
+                if !emit(&self.field, lines, self.bottom) {
                     return false;
                 }
             }
@@ -580,15 +632,34 @@ impl Decoder {
         let first = (start + samples(standard.active_start_us - 1.0)).round() as u64;
         let last =
             (start + samples(standard.active_start_us + standard.active_us + 1.0)).round() as u64;
-        self.chroma.clear();
-        self.carrier.clear();
-        let mut phasor = Complex32::from_polar(1.0, -((omega * first as f64) % TAU) as f32);
+        let count = (last - first) as usize;
+        self.chroma.resize(count, Complex32::ZERO);
+        self.carrier.resize(count, Complex32::ZERO);
+        let start_phasor = Complex32::from_polar(1.0, -((omega * first as f64) % TAU) as f32);
         let step = Complex32::from_polar(1.0, -omega as f32);
-        for n in first..last {
-            let value = self.video[(n - self.base) as usize] - blank;
-            self.chroma.push(phasor * (2.0 * value));
-            self.carrier.push(phasor.conj());
-            phasor *= step;
+        let mut advance = Complex32::ONE;
+        let mut lanes = [start_phasor; LANES];
+        for lane in &mut lanes {
+            *lane = start_phasor * advance;
+            advance *= step;
+        }
+        let video = &self.video[(first - self.base) as usize..][..count];
+        for ((chroma, carrier), video) in self
+            .chroma
+            .chunks_mut(LANES)
+            .zip(self.carrier.chunks_mut(LANES))
+            .zip(video.chunks(LANES))
+        {
+            for (((chroma, carrier), &value), phasor) in chroma
+                .iter_mut()
+                .zip(carrier.iter_mut())
+                .zip(video)
+                .zip(&mut lanes)
+            {
+                *chroma = *phasor * (2.0 * (value - blank));
+                *carrier = phasor.conj();
+                *phasor *= advance;
+            }
         }
         let length = (CHROMA_CYCLES * RATE / standard.subcarrier_hz).round() as usize;
         let blend = self.colour_line == Some(line.wrapping_sub(1));
@@ -599,7 +670,7 @@ impl Decoder {
         let origin = start + samples(standard.active_start_us);
         for x in 0..WIDTH {
             let t = origin + (x as f64 + 0.5) * pixel_step;
-            let n = t.round() as u64;
+            let n = (t + 0.5) as u64;
             let c = self.chroma[(n - first) as usize];
             let carrier = self.carrier[(n - first) as usize];
             let luma = (self.at(t) - blank - (c * carrier).re) / scale;
@@ -618,7 +689,10 @@ impl Decoder {
             } else {
                 current
             };
-            self.field[line * WIDTH + x] = [luma, u, v];
+            let index = line * WIDTH + x;
+            self.field[0][index] = luma;
+            self.field[1][index] = u;
+            self.field[2][index] = v;
         }
         self.drawn = true;
     }
@@ -645,6 +719,13 @@ fn box_filter(input: &[Complex32], output: &mut Vec<Complex32>, length: usize) {
     }
 }
 
+#[inline(always)]
+fn discriminate(z: Complex32, before: Complex32, step: Complex32) -> f32 {
+    let product = z * before.conj() * step;
+    angle(product.im, product.re).clamp(-MAX_STEP, MAX_STEP)
+}
+
+#[inline(always)]
 fn angle(y: f32, x: f32) -> f32 {
     let (ax, ay) = (x.abs(), y.abs());
     let swap = ay > ax;
@@ -661,12 +742,23 @@ fn angle(y: f32, x: f32) -> f32 {
 }
 
 fn envelope(iq: &[Complex32]) -> (f32, f32) {
-    let (mut m2, mut m4) = (0.0f64, 0.0f64);
-    for z in iq {
-        let p = f64::from(z.norm_sqr());
-        m2 += p;
-        m4 += p * p;
+    const LANES: usize = 4;
+    let (mut m2, mut m4) = ([0.0f64; LANES], [0.0f64; LANES]);
+    let chunks = iq.chunks_exact(LANES);
+    let tail = chunks.remainder();
+    for chunk in chunks {
+        for ((m2, m4), z) in m2.iter_mut().zip(&mut m4).zip(chunk) {
+            let p = f64::from(z.norm_sqr());
+            *m2 += p;
+            *m4 += p * p;
+        }
     }
+    for (z, (m2, m4)) in tail.iter().zip(m2.iter_mut().zip(&mut m4)) {
+        let p = f64::from(z.norm_sqr());
+        *m2 += p;
+        *m4 += p * p;
+    }
+    let (m2, m4): (f64, f64) = (m2.iter().sum(), m4.iter().sum());
     let n = iq.len().max(1) as f64;
     let (m2, m4) = (m2 / n, m4 / n);
     let signal = (2.0 * m2 * m2 - m4).max(0.0).sqrt();
@@ -724,14 +816,16 @@ fn combine(antennas: &mut [Antenna], reference: usize, output: &mut Vec<Complex3
 
 impl Antenna {
     fn convert(&mut self, bytes: &[u8]) {
-        self.iq.clear();
-        self.iq.extend(bytes.chunks_exact(4).map(|pair| {
-            Complex32::new(
+        self.iq.resize(bytes.len() / 4, Complex32::ZERO);
+        let mut sums = [Complex32::ZERO; 8];
+        for (index, (z, pair)) in self.iq.iter_mut().zip(bytes.chunks_exact(4)).enumerate() {
+            *z = Complex32::new(
                 f32::from(i16::from_le_bytes([pair[0], pair[1]])),
                 f32::from(i16::from_le_bytes([pair[2], pair[3]])),
-            )
-        }));
-        let mean = self.iq.iter().sum::<Complex32>() / self.iq.len().max(1) as f32;
+            );
+            sums[index % 8] += *z;
+        }
+        let mean = sums.iter().sum::<Complex32>() / self.iq.len().max(1) as f32;
         self.dc += 0.1 * (mean - self.dc);
         for z in &mut self.iq {
             *z -= self.dc;
@@ -743,11 +837,11 @@ fn decode(
     config: &Config,
     streams: Vec<Receiver<Block<u8>>>,
     spares: Vec<Sender<Vec<u8>>>,
-    mut output: Option<impl Write>,
+    mut output: Option<impl Write + Send>,
     mut preview: Option<window::Preview>,
     status: &Mutex<String>,
 ) -> io::Result<()> {
-    let mut decoder = Decoder::new(config.input_msps, config.offset_hz);
+    let mut front = Front::new(config.input_msps, config.offset_hz);
     let mut antennas: Vec<Antenna> = streams
         .iter()
         .map(|_| Antenna {
@@ -760,78 +854,112 @@ fn decode(
         .collect();
     let mut reference = 0;
     let mut combined = Vec::new();
-    let mut failure = None;
-    loop {
-        let mut blocks = Vec::with_capacity(streams.len());
-        for stream in &streams {
-            match stream.recv() {
-                Ok(block) => blocks.push(block),
-                Err(_) => break,
-            }
-        }
-        if blocks.len() < streams.len() {
-            break;
-        }
-        for (antenna, block) in antennas.iter_mut().zip(&blocks) {
-            antenna.convert(&block.data);
-            let (signal, noise) = envelope(&antenna.iq);
-            if antenna.signal == 0.0 {
-                (antenna.signal, antenna.noise) = (signal, noise);
-            }
-            antenna.signal += 0.3 * (signal - antenna.signal);
-            antenna.noise += 0.3 * (noise - antenna.noise);
-        }
-        let best = (0..antennas.len())
-            .max_by(|&a, &b| antennas[a].snr_db().total_cmp(&antennas[b].snr_db()))
-            .unwrap();
-        if antennas[best].snr_db() > antennas[reference].snr_db() + REFERENCE_DB {
-            reference = best;
-        }
-        combine(&mut antennas, reference, &mut combined);
-        let open = decoder.push(&combined, |frame| {
-            if let Some(output) = &mut output
-                && let Err(error) = output.write_all(frame)
-            {
-                failure = Some(error);
-                return false;
-            }
-            match &mut preview {
-                Some(preview) => {
-                    preview.draw(0, frame);
-                    preview.show()
+    let pal = AtomicBool::new(false);
+    let (video_sender, video_receiver) = sync_channel::<(Vec<f32>, String)>(QUEUE);
+    let (video_spare_sender, video_spares) = channel::<Vec<f32>>();
+    let (field_sender, field_receiver) = sync_channel::<(Planes, usize, bool)>(2);
+    let (field_spare_sender, field_spares) = channel::<Planes>();
+    thread::scope(|scope| {
+        let pal = &pal;
+        let lines = scope.spawn(move || {
+            let mut decoder = Decoder::new();
+            for (video, snrs) in video_receiver {
+                let open = decoder.push(&video, |field, lines, bottom| {
+                    let mut copy = field_spares
+                        .try_recv()
+                        .unwrap_or_else(|_| planes(WIDTH * PAL.active_lines));
+                    for (to, from) in copy.iter_mut().zip(field) {
+                        to.copy_from_slice(from);
+                    }
+                    field_sender.send((copy, lines, bottom)).is_ok()
+                });
+                pal.store(decoder.standard.pal, Ordering::Relaxed);
+                *status.lock().unwrap() =
+                    format!("{} | {snrs} | {} fields", decoder.status(), decoder.fields);
+                let _ = video_spare_sender.send(video);
+                if !open {
+                    break;
                 }
-                None => true,
             }
-        });
-        let snrs: Vec<String> = antennas
-            .iter()
-            .zip(["A", "B"])
-            .map(|(antenna, name)| format!("{name} {:.1} dB", antenna.snr_db()))
-            .collect();
-        *status.lock().unwrap() = format!(
-            "{} | {} | {} fields",
-            decoder.status(),
-            snrs.join(" "),
             decoder.fields
-        );
-        for (block, spare) in blocks.into_iter().zip(&spares) {
-            let _ = spare.send(block.data);
+        });
+        let pictures = scope.spawn(move || -> io::Result<()> {
+            let mut picture = Picture::new();
+            for (field, lines, bottom) in field_receiver {
+                let frame = picture.process(&field, lines, bottom);
+                if let Some(output) = &mut output {
+                    output.write_all(frame)?;
+                }
+                if let Some(preview) = &mut preview {
+                    preview.draw(0, frame);
+                    if !preview.show() {
+                        break;
+                    }
+                }
+                let _ = field_spare_sender.send(field);
+            }
+            if let Some(output) = &mut output {
+                output.flush()?;
+            }
+            Ok(())
+        });
+        loop {
+            let mut blocks = Vec::with_capacity(streams.len());
+            for stream in &streams {
+                match stream.recv() {
+                    Ok(block) => blocks.push(block),
+                    Err(_) => break,
+                }
+            }
+            if blocks.len() < streams.len() {
+                break;
+            }
+            for (antenna, block) in antennas.iter_mut().zip(&blocks) {
+                antenna.convert(&block.data);
+                let (signal, noise) = envelope(&antenna.iq);
+                if antenna.signal == 0.0 {
+                    (antenna.signal, antenna.noise) = (signal, noise);
+                }
+                antenna.signal += 0.3 * (signal - antenna.signal);
+                antenna.noise += 0.3 * (noise - antenna.noise);
+            }
+            let best = (0..antennas.len())
+                .max_by(|&a, &b| antennas[a].snr_db().total_cmp(&antennas[b].snr_db()))
+                .unwrap();
+            if antennas[best].snr_db() > antennas[reference].snr_db() + REFERENCE_DB {
+                reference = best;
+            }
+            combine(&mut antennas, reference, &mut combined);
+            let video_hz = if pal.load(Ordering::Relaxed) {
+                PAL.video_hz
+            } else {
+                NTSC.video_hz
+            };
+            let mut video = video_spares.try_recv().unwrap_or_default();
+            video.clear();
+            front.push(&combined, video_hz, &mut video);
+            let snrs: Vec<String> = antennas
+                .iter()
+                .zip(["A", "B"])
+                .map(|(antenna, name)| format!("{name} {:.1} dB", antenna.snr_db()))
+                .collect();
+            for (block, spare) in blocks.into_iter().zip(&spares) {
+                let _ = spare.send(block.data);
+            }
+            if video_sender.send((video, snrs.join(" "))).is_err() {
+                break;
+            }
         }
-        if let Some(error) = failure {
-            return Err(error);
+        drop(video_sender);
+        let fields = lines.join().expect("analog line thread panicked");
+        let shown = pictures.join().expect("analog picture thread panicked");
+        eprintln!("{}", status.lock().unwrap());
+        shown?;
+        if fields == 0 {
+            return Err(io::Error::other("no analog fields decoded"));
         }
-        if !open {
-            break;
-        }
-    }
-    eprintln!("{}", status.lock().unwrap());
-    if let Some(output) = &mut output {
-        output.flush()?;
-    }
-    if decoder.fields == 0 {
-        return Err(io::Error::other("no analog fields decoded"));
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 pub fn receive(

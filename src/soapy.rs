@@ -10,6 +10,9 @@ use crate::recording::{self, Prefetch};
 const SAMPLES: usize = 1 << 14;
 const QUEUE: usize = 256;
 const TIMEOUT_US: i64 = 1_000_000;
+const FULL_SCALE: f32 = 32768.0;
+const ROUND: f32 = 12_582_912.0;
+const ROUND_OFFSET: u32 = 1 << 22;
 
 pub struct Tuning {
     pub centre_hz: f64,
@@ -62,15 +65,15 @@ fn run(
         device.set_gain_mode(Direction::Rx, channel, false)?;
         device.set_gain(Direction::Rx, channel, tuning.gain_db)?;
     }
-    let mut stream = device.rx_stream::<Complex<i16>>(&channels)?;
+    let mut stream = device.rx_stream::<Complex<f32>>(&channels)?;
     stream.activate(None)?;
     if let Some(started) = started.take() {
         let _ = started.send(Ok(()));
     }
     let mut overflows = 0u64;
-    let mut buffers = vec![vec![Complex::new(0i16, 0i16); SAMPLES]; senders.len()];
+    let mut buffers = vec![vec![Complex::new(0.0f32, 0.0); SAMPLES]; senders.len()];
     loop {
-        let mut slices: Vec<&mut [Complex<i16>]> = buffers
+        let mut slices: Vec<&mut [Complex<f32>]> = buffers
             .iter_mut()
             .map(|buffer| buffer.as_mut_slice())
             .collect();
@@ -85,17 +88,19 @@ fn run(
             Err(error) => return Err(error),
         };
         for (buffer, sender) in buffers.iter().zip(senders) {
-            let bytes = buffer[..count]
-                .iter()
-                .flat_map(|z| {
-                    let [a, b] = z.re.to_le_bytes();
-                    let [c, d] = z.im.to_le_bytes();
-                    [a, b, c, d]
-                })
-                .collect();
+            let mut bytes = vec![0; 4 * count];
+            for (out, z) in bytes.chunks_exact_mut(4).zip(&buffer[..count]) {
+                let pair = sample(z.re) | sample(z.im) << 16;
+                out.copy_from_slice(&pair.to_le_bytes());
+            }
             if sender.send(Ok(bytes)).is_err() {
                 return Ok(());
             }
         }
     }
+}
+
+fn sample(value: f32) -> u32 {
+    let scaled = (value * FULL_SCALE).clamp(-FULL_SCALE, FULL_SCALE - 1.0);
+    ((scaled + ROUND).to_bits() & 0x7f_ffff).wrapping_sub(ROUND_OFFSET) & 0xffff
 }
