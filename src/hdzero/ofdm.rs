@@ -41,6 +41,7 @@ const QUALITY_RATE: f32 = 0.01;
 const SCATTERED_SCALE: f32 = 0.75;
 const FIRST_TAP: i32 = -8;
 const TAPS: usize = 37;
+const PADDED_TAPS: usize = TAPS.next_multiple_of(8);
 
 #[derive(Clone)]
 struct DataCarrier {
@@ -74,7 +75,6 @@ struct Antenna {
     pilots: [Complex32; PILOTS.len()],
     estimates: [Estimate; GRID],
     estimated: bool,
-    observations: Vec<Complex32>,
     taps: [Complex32; TAPS],
     response: [Complex32; N],
     quality: f32,
@@ -146,7 +146,7 @@ struct Shared<'a> {
     fft: &'a dyn Fft<f32>,
     carriers: &'a [Vec<DataCarrier>; 4],
     scattered: &'a [Option<DataCarrier>],
-    fit: &'a [Complex32],
+    fit: &'a [f32],
     basis: &'a [Complex32],
     windows: [Complex32; PILOTS.len()],
 }
@@ -164,7 +164,7 @@ pub struct Demodulator {
     pilot_windows: [Complex32; PILOTS.len()],
     carriers: [Vec<DataCarrier>; 4],
     scattered: Vec<Option<DataCarrier>>,
-    fit: Vec<Complex32>,
+    fit: Vec<f32>,
     basis: Vec<Complex32>,
     equalized: Vec<Complex32>,
     carrier_bands: [Vec<usize>; 4],
@@ -983,7 +983,7 @@ impl Helper {
         fft: Arc<dyn Fft<f32>>,
         carriers: [Vec<DataCarrier>; 4],
         scattered: Vec<Option<DataCarrier>>,
-        fit: Vec<Complex32>,
+        fit: Vec<f32>,
         basis: Vec<Complex32>,
         windows: [Complex32; PILOTS.len()],
     ) -> Self {
@@ -1023,7 +1023,6 @@ impl Antenna {
             pilots: [Complex32::ZERO; PILOTS.len()],
             estimates: [Estimate::default(); GRID],
             estimated: false,
-            observations: Vec::new(),
             taps: [Complex32::ZERO; TAPS],
             response: [Complex32::ZERO; N],
             quality: 0.0,
@@ -1159,17 +1158,26 @@ impl Antenna {
     }
 
     fn fit(&mut self, shared: &Shared<'_>, observed: &[Complex32; PILOTS.len()]) {
-        self.observations.clear();
-        self.observations.extend(
-            self.estimates
-                .iter()
-                .zip(shared.scattered)
-                .filter(|(_, point)| point.is_some())
-                .map(|(estimate, _)| estimate.now())
-                .chain(observed.iter().copied()),
-        );
-        for (tap, row) in shared.fit.chunks_exact(self.observations.len()).enumerate() {
-            self.taps[tap] = row.iter().zip(&self.observations).map(|(a, b)| a * b).sum();
+        let mut re = [0.0f32; PADDED_TAPS];
+        let mut im = [0.0f32; PADDED_TAPS];
+        let observations = self
+            .estimates
+            .iter()
+            .zip(shared.scattered)
+            .filter(|(_, point)| point.is_some())
+            .map(|(estimate, _)| estimate.now())
+            .chain(observed.iter().copied());
+        for (value, column) in observations.zip(shared.fit.chunks_exact(2 * PADDED_TAPS)) {
+            let (column_re, column_im) = column.split_at(PADDED_TAPS);
+            for (((re, im), &a_re), &a_im) in
+                re.iter_mut().zip(&mut im).zip(column_re).zip(column_im)
+            {
+                *re += a_re * value.re - a_im * value.im;
+                *im += a_re * value.im + a_im * value.re;
+            }
+        }
+        for ((tap, re), im) in self.taps.iter_mut().zip(re).zip(im) {
+            *tap = Complex32::new(re, im);
         }
     }
 
@@ -1302,7 +1310,7 @@ fn track_pilots(
     (*pilots, false)
 }
 
-fn fit_matrix(scattered: &[Option<DataCarrier>]) -> Vec<Complex32> {
+fn fit_matrix(scattered: &[Option<DataCarrier>]) -> Vec<f32> {
     let places: Vec<i16> = scattered
         .iter()
         .enumerate()
@@ -1354,13 +1362,16 @@ fn fit_matrix(scattered: &[Option<DataCarrier>]) -> Vec<Complex32> {
             }
         }
     }
-    (0..TAPS)
-        .flat_map(|tap| (0..places.len()).map(move |r| (tap, r)))
-        .map(|(tap, r)| {
+    let mut fit = vec![0.0; 2 * PADDED_TAPS * places.len()];
+    for (r, column) in fit.chunks_exact_mut(2 * PADDED_TAPS).enumerate() {
+        let (column_re, column_im) = column.split_at_mut(PADDED_TAPS);
+        for tap in 0..TAPS {
             let value = system[tap * width + TAPS + r];
-            Complex32::new(value.re as f32, value.im as f32)
-        })
-        .collect()
+            column_re[tap] = value.re as f32;
+            column_im[tap] = value.im as f32;
+        }
+    }
+    fit
 }
 
 fn model(k: i16, tap: usize) -> Complex32 {
