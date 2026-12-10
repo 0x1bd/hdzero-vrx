@@ -6,3 +6,7 @@ license = "GPL-2.0-only"
 
 [dependencies]
 rustfft = "6.4.1"
+burn = { version = "0.22.1", default-features = false, features = ["std", "vulkan", "pytorch", "fusion", "autotune"], optional = true }
+
+[features]
+network = ["dep:burn"]

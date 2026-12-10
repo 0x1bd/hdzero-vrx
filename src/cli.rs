@@ -15,7 +15,7 @@ pub const USAGE: &str = "Usage:
   hdzero-vrx dataset FRAMES.rgbx OUTPUT_DIR [--snr DB] [--fades PER_SECOND] [--seed N]
                      [--antennas N] [--echoes N] [--swing DB]
 
-Replay and stream also accept --msps 20|40 and --offset-hz HZ.
+Replay and stream also accept --msps 20|40, --offset-hz HZ and --network MODEL.pt [--widths 24,32,64,128].
 Replay and stream write raw RGBX to stdout.
 Synth writes a synthetic 720p60 VTX as 40 MS/s CS16 to stdout, from a test card or 960x720
 RGBX frames (looped), and with --truth the pictures it sent; score compares those with what
@@ -39,6 +39,9 @@ pub struct Config {
     pub antenna_b: Option<PathBuf>,
     pub realtime: bool,
     pub repair: bool,
+    pub network: Option<PathBuf>,
+    #[cfg_attr(not(feature = "network"), allow(dead_code))]
+    pub widths: Vec<usize>,
     pub format: Format,
     pub input_msps: u32,
     pub offset_hz: f64,
@@ -127,6 +130,8 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
     let mut input_msps = None;
     let mut offset_hz: f64 = -1.98e6;
     let mut antenna_b = None;
+    let mut network = None;
+    let mut widths = vec![24, 32, 64, 128];
     while let Some(option) = args.next() {
         match option.to_str() {
             Some("-h" | "--help") => return Ok(None),
@@ -142,7 +147,11 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
                 antenna_b = Some(args.next().ok_or("missing antenna B recording")?.into());
                 continue;
             }
-            Some("--format" | "--msps" | "--offset-hz") => {}
+            Some("--network") => {
+                network = Some(args.next().ok_or("missing network model")?.into());
+                continue;
+            }
+            Some("--format" | "--msps" | "--offset-hz" | "--widths") => {}
             _ => return Err(format!("unknown option {}", option.to_string_lossy())),
         }
         let value = args
@@ -169,6 +178,13 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
             Some("--offset-hz") => {
                 offset_hz = value.parse().map_err(|_| "invalid carrier offset")?;
             }
+            Some("--widths") => {
+                widths = value
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<Result<_, _>>()
+                    .map_err(|_| "invalid network widths")?;
+            }
             _ => unreachable!(),
         }
     }
@@ -186,6 +202,8 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
         antenna_b,
         realtime,
         repair,
+        network,
+        widths,
         format,
         input_msps,
         offset_hz,

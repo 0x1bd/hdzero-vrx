@@ -4,6 +4,8 @@ mod dataset;
 mod eval;
 mod hdzero;
 mod latency;
+#[cfg(feature = "network")]
+mod network;
 mod score;
 mod synth;
 mod video;
@@ -19,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cli::{Command, Config};
-use hdzero::{CellQuality, Demodulator, PictureDecoder, Repair, Resampler};
+use hdzero::{CellQuality, Demodulator, PictureDecoder, Repair, Resampler, risk_map};
 use latency::{IngressClock, Latencies};
 use rustfft::num_complex::Complex32;
 use video::{Frame, ImageProcessor, Passthrough};
@@ -219,7 +221,11 @@ fn demodulate(
     status: &Status,
 ) {
     let layout = config.format.layout();
-    let mut demodulator = Demodulator::with_antennas(layout, config.repair, streams.len());
+    let mut demodulator = Demodulator::with_antennas(
+        layout,
+        config.repair || config.network.is_some(),
+        streams.len(),
+    );
     let mut ingress = IngressClock::new(config.input_msps, layout.ofdm_msps);
     let mut blocks = Vec::with_capacity(streams.len());
     let mut sent = (u64::MAX, 0);
@@ -289,6 +295,7 @@ fn write_frames(
     let gap = 4 * u64::from(layout.ofdm_msps) * 1_000_000 / layout.fps as u64;
     let mut previous_frame = None;
     let mut pixels = vec![0; layout.frame_bytes()];
+    let mut risk = Vec::new();
     let mut cells = Vec::with_capacity(layout.picture_cells());
     let mut frame_id = u64::MAX;
     let mut latencies = Latencies::new();
@@ -322,19 +329,28 @@ fn write_frames(
             picture_decoder.decode_rows(&cells, &mut pixels, update.rows);
         }
         if let Some(completed) = update.completed {
-            if let (Some(repair), Some(uncertainty)) = (&mut repair, &completed.uncertainty) {
-                let first = completed.first_sample;
-                if previous_frame.is_some_and(|previous: u64| first.saturating_sub(previous) > gap)
-                {
-                    repair.reset();
+            let first = completed.first_sample;
+            let fresh =
+                previous_frame.is_none_or(|previous: u64| first.saturating_sub(previous) > gap);
+            previous_frame = Some(first);
+            risk.clear();
+            if let Some(uncertainty) = &completed.uncertainty {
+                match &mut repair {
+                    Some(repair) => {
+                        if fresh {
+                            repair.reset();
+                        }
+                        repair.process(&cells, uncertainty, &mut pixels);
+                    }
+                    None => risk_map(layout, &cells, uncertainty, &mut risk),
                 }
-                previous_frame = Some(first);
-                repair.process(&cells, uncertainty, &mut pixels);
             }
             let decoded = Instant::now();
             let mut frame = Frame {
                 pixels: &mut pixels,
                 layout,
+                risk: &risk,
+                fresh,
                 first_input: completed.first_input,
                 last_input: completed.last_input,
             };
@@ -364,6 +380,27 @@ fn write_frames(
     Ok(())
 }
 
+#[cfg(feature = "network")]
+fn processor(config: &Config) -> io::Result<Box<dyn ImageProcessor + Send>> {
+    Ok(match &config.network {
+        Some(path) => Box::new(
+            network::Restorer::load(path, &config.widths, config.format.layout())
+                .map_err(io::Error::other)?,
+        ),
+        None => Box::new(Passthrough),
+    })
+}
+
+#[cfg(not(feature = "network"))]
+fn processor(config: &Config) -> io::Result<Box<dyn ImageProcessor + Send>> {
+    match config.network {
+        Some(_) => Err(io::Error::other(
+            "built without the network feature (cargo build --features network)",
+        )),
+        None => Ok(Box::new(Passthrough)),
+    }
+}
+
 fn run(command: Command) -> io::Result<()> {
     if let Command::Score {
         truth,
@@ -386,19 +423,16 @@ fn run(command: Command) -> io::Result<()> {
     }
     let output = File::from(stdout.as_fd().try_clone_to_owned()?);
     match command {
-        Command::Iq(config) => match &config.source {
-            Some(path) => {
-                let antenna_b = config.antenna_b.as_ref().map(File::open).transpose()?;
-                receive(&config, File::open(path)?, antenna_b, output, Passthrough)
+        Command::Iq(config) => {
+            let processor = processor(&config)?;
+            match &config.source {
+                Some(path) => {
+                    let antenna_b = config.antenna_b.as_ref().map(File::open).transpose()?;
+                    receive(&config, File::open(path)?, antenna_b, output, processor)
+                }
+                None => receive(&config, io::stdin().lock(), None::<File>, output, processor),
             }
-            None => receive(
-                &config,
-                io::stdin().lock(),
-                None::<File>,
-                output,
-                Passthrough,
-            ),
-        },
+        }
         Command::Synth(config) => synth::run(&config, output),
         Command::Score { .. } | Command::Dataset(_) => unreachable!(),
     }
