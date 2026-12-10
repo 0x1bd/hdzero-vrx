@@ -1,3 +1,4 @@
+mod analog;
 mod cli;
 mod dataset;
 #[cfg(test)]
@@ -82,7 +83,15 @@ fn receive(
         let (preview, shown) = if config.window {
             let columns = 1 + usize::from(config.network.is_some());
             let (preview, display) = window::open(layout.width, layout.height, columns);
-            let shown = scope.spawn(move || display.run(|| *status.lock().unwrap()));
+            let shown = scope.spawn(move || {
+                display.run(|| {
+                    let (locked, evm, dropped) = *status.lock().unwrap();
+                    format!(
+                        "{} | EVM {evm:.1} dB | dropped {dropped}",
+                        if locked { "locked" } else { "searching" },
+                    )
+                })
+            });
             (Some(preview), Some(shown))
         } else {
             (None, None)
@@ -147,21 +156,7 @@ fn receive(
             )
         });
 
-        let mut recorder_senders = Vec::new();
-        let mut recorders = Vec::new();
-        if let Some(name) = &config.record {
-            for path in &recording::paths(name)[..antennas] {
-                let mut writer = recording::Writer::create(path)?;
-                let (sender, blocks) = sync_channel::<Vec<u8>>(4 * QUEUE);
-                recorder_senders.push(sender);
-                recorders.push(scope.spawn(move || {
-                    for block in blocks {
-                        writer.write(&block)?;
-                    }
-                    writer.finish()
-                }));
-            }
-        }
+        let (recorder_senders, recorders) = recorders(scope, config, antennas)?;
         let read = read_blocks(
             config,
             &mut input,
@@ -180,6 +175,34 @@ fn receive(
         });
         read.and(recorded).and(written).and(shown)
     })
+}
+
+type Recorders<'scope> = (
+    Vec<SyncSender<Vec<u8>>>,
+    Vec<thread::ScopedJoinHandle<'scope, io::Result<()>>>,
+);
+
+fn recorders<'scope>(
+    scope: &'scope thread::Scope<'scope, '_>,
+    config: &Config,
+    antennas: usize,
+) -> io::Result<Recorders<'scope>> {
+    let mut senders = Vec::new();
+    let mut handles = Vec::new();
+    if let Some(name) = &config.record {
+        for path in &recording::paths(name)[..antennas] {
+            let mut writer = recording::Writer::create(path)?;
+            let (sender, blocks) = sync_channel::<Vec<u8>>(4 * QUEUE);
+            senders.push(sender);
+            handles.push(scope.spawn(move || {
+                for block in blocks {
+                    writer.write(&block)?;
+                }
+                writer.finish()
+            }));
+        }
+    }
+    Ok((senders, handles))
 }
 
 fn read_blocks(
@@ -532,23 +555,35 @@ fn run(command: Command) -> io::Result<()> {
     }
     let output = File::from(stdout.as_fd().try_clone_to_owned()?);
     match command {
+        Command::Iq(config) if config.analog => {
+            let output = (!config.window).then_some(output);
+            match &config.source {
+                Some(path) => {
+                    let input = recording::prefetch(recording::open(path)?);
+                    let antenna_b = config
+                        .antenna_b
+                        .as_deref()
+                        .map(recording::open)
+                        .transpose()?
+                        .map(recording::prefetch);
+                    analog::receive(&config, input, antenna_b, output)
+                }
+                None => analog::receive(&config, io::stdin().lock(), None::<File>, output),
+            }
+        }
         Command::Iq(config) => {
             let processor = processor(&config)?;
             let output = (!config.window).then_some(output);
             match &config.source {
                 Some(path) => {
+                    let input = recording::prefetch(recording::open(path)?);
                     let antenna_b = config
                         .antenna_b
                         .as_deref()
                         .map(recording::open)
-                        .transpose()?;
-                    receive(
-                        &config,
-                        recording::open(path)?,
-                        antenna_b,
-                        output,
-                        processor,
-                    )
+                        .transpose()?
+                        .map(recording::prefetch);
+                    receive(&config, input, antenna_b, output, processor)
                 }
                 None => receive(&config, io::stdin().lock(), None::<File>, output, processor),
             }

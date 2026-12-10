@@ -76,7 +76,7 @@ impl Preview {
 }
 
 impl Display {
-    pub fn run(self, status: impl Fn() -> (bool, f32, u64)) -> io::Result<()> {
+    pub fn run(self, status: impl Fn() -> String) -> io::Result<()> {
         let failed = |error: minifb::Error| io::Error::other(format!("window: {error}"));
         let mut window = Window::new(
             "hdzero-vrx",
@@ -109,11 +109,7 @@ impl Display {
             }
             let now = Instant::now();
             if now >= title_at {
-                let (locked, evm, dropped) = status();
-                window.set_title(&format!(
-                    "hdzero-vrx: {} | EVM {evm:.1} dB | dropped {dropped} | {shown} fps",
-                    if locked { "locked" } else { "searching" },
-                ));
+                window.set_title(&format!("hdzero-vrx: {} | {shown} fps", status()));
                 shown = 0;
                 title_at = now + Duration::from_secs(1);
             }

@@ -1,6 +1,9 @@
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, sync_channel};
+use std::thread;
 
 const CHUNK: usize = 1 << 20;
 const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
@@ -94,7 +97,63 @@ impl<R: Read> Read for Planes<R> {
     }
 }
 
+pub struct Prefetch {
+    chunks: Receiver<io::Result<Vec<u8>>>,
+    chunk: Vec<u8>,
+    at: usize,
+}
+
+pub fn prefetch(mut inner: impl Read + Send + 'static) -> Prefetch {
+    let (sender, chunks) = sync_channel(64);
+    thread::spawn(move || {
+        loop {
+            let mut chunk = vec![0; 1 << 16];
+            match inner.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(count) => {
+                    chunk.truncate(count);
+                    if sender.send(Ok(chunk)).is_err() {
+                        break;
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => {
+                    let _ = sender.send(Err(error));
+                    break;
+                }
+            }
+        }
+    });
+    Prefetch {
+        chunks,
+        chunk: Vec::new(),
+        at: 0,
+    }
+}
+
+impl Read for Prefetch {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.at == self.chunk.len() {
+            match self.chunks.recv() {
+                Ok(Ok(chunk)) => {
+                    self.chunk = chunk;
+                    self.at = 0;
+                }
+                Ok(Err(error)) => return Err(error),
+                Err(_) => return Ok(0),
+            }
+        }
+        let count = buffer.len().min(self.chunk.len() - self.at);
+        buffer[..count].copy_from_slice(&self.chunk[self.at..self.at + count]);
+        self.at += count;
+        Ok(count)
+    }
+}
+
 pub fn open(path: &Path) -> io::Result<Box<dyn Read + Send>> {
+    if std::fs::metadata(path)?.file_type().is_fifo() {
+        return Ok(Box::new(File::open(path)?));
+    }
     let mut file = File::open(path)?;
     let mut magic = [0; 4];
     let compressed = file.read_exact(&mut magic).is_ok() && magic == MAGIC;

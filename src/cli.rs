@@ -15,7 +15,7 @@ pub const USAGE: &str = "Usage:
   hdzero-vrx dataset FRAMES.rgbx OUTPUT_DIR [--snr DB] [--fades PER_SECOND] [--seed N]
                      [--antennas N] [--echoes N] [--swing DB]
 
-Replay and stream also accept --msps 20|40, --offset-hz HZ, --network MODEL.pt [--widths 24,32,64,128],
+Replay and stream also accept --analog (FM PAL/NTSC instead of HDZero, 20 MS/s by default), --msps 20|40, --offset-hz HZ, --network MODEL.pt [--widths 24,32,64,128],
 --window and --record NAME (writes NAME.cs16.zst and, with two antennas, NAME-b.cs16.zst;
 replay reads these directly).
 Replay and stream write raw RGBX to stdout, or show the pictures with --window.
@@ -47,6 +47,7 @@ pub struct Config {
     #[cfg_attr(not(feature = "network"), allow(dead_code))]
     pub widths: Vec<usize>,
     pub format: Format,
+    pub analog: bool,
     pub input_msps: u32,
     pub offset_hz: f64,
 }
@@ -132,8 +133,9 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
     let mut realtime = false;
     let mut repair = false;
     let mut window = false;
+    let mut analog = false;
     let mut input_msps = None;
-    let mut offset_hz: f64 = -1.98e6;
+    let mut offset_hz = None;
     let mut antenna_b = None;
     let mut network = None;
     let mut record = None;
@@ -151,6 +153,10 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
             }
             Some("--window") => {
                 window = true;
+                continue;
+            }
+            Some("--analog") => {
+                analog = true;
                 continue;
             }
             Some("--b") if source.is_some() => {
@@ -190,7 +196,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
                 });
             }
             Some("--offset-hz") => {
-                offset_hz = value.parse().map_err(|_| "invalid carrier offset")?;
+                offset_hz = Some(value.parse().map_err(|_| "invalid carrier offset")?);
             }
             Some("--widths") => {
                 widths = value
@@ -203,11 +209,19 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
         }
     }
 
-    let default_msps = format.layout().input_msps;
+    let default_msps = if analog {
+        20
+    } else {
+        format.layout().input_msps
+    };
     let input_msps = input_msps.unwrap_or(default_msps);
     if input_msps < default_msps {
         return Err("the selected HDZero format requires 40 MS/s".into());
     }
+    if analog && (repair || network.is_some()) {
+        return Err("--repair and --network apply to HDZero only".into());
+    }
+    let offset_hz: f64 = offset_hz.unwrap_or(if analog { -2e6 } else { -1.98e6 });
     if !offset_hz.is_finite() || offset_hz.abs() >= f64::from(input_msps) * 0.5e6 {
         return Err("carrier offset is outside the input bandwidth".into());
     }
@@ -221,6 +235,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
         network,
         widths,
         format,
+        analog,
         input_msps,
         offset_hz,
     })))
