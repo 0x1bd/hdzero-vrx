@@ -697,7 +697,7 @@ impl Demodulator {
             .filter(|&due| {
                 start.is_none()
                     && self.layout.symbol_count == FRAME_SYMBOLS
-                    && self.fly < FLY_MAX
+                    && (self.measure_uncertainty || self.fly < FLY_MAX)
                     && symbol == due + 15
             });
         if scheduled.is_some() {
@@ -772,7 +772,8 @@ impl Demodulator {
             if ready - frame.rows >= 4 {
                 let rows = frame.rows..ready;
                 frame.rows = ready;
-                let noise = 2 * frame.strip_noise > frame.strip_symbols;
+                let noise =
+                    !self.measure_uncertainty && 2 * frame.strip_noise > frame.strip_symbols;
                 frame.strip_symbols = 0;
                 frame.strip_noise = 0;
                 if noise {
@@ -794,7 +795,7 @@ impl Demodulator {
         let rows = frame.rows..row_count;
         let id = frame.symbol;
         let completed = Some((frame.first_sample, end));
-        let noise = 2 * frame.noise > frame.symbols;
+        let noise = !self.measure_uncertainty && 2 * frame.noise > frame.symbols;
         self.frame = None;
         if noise
             || self.cells.len() < (self.layout.symbol_count - 17) * DATA_CARRIERS[phase].len() / 2
