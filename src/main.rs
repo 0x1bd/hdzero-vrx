@@ -12,9 +12,10 @@ mod video;
 mod window;
 
 use std::fs::File;
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufWriter, IsTerminal, Read, Write};
 use std::ops::Range;
 use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
@@ -141,20 +142,57 @@ fn receive(
             )
         });
 
+        let recorder = match &config.record {
+            Some(path) => {
+                let mut files = vec![File::create(path)?];
+                if antenna_b.is_some() {
+                    files.push(File::create(antenna_b_path(path))?);
+                }
+                let (sender, blocks) = sync_channel::<Vec<Vec<u8>>>(4 * QUEUE);
+                Some((sender, scope.spawn(move || record(files, blocks))))
+            }
+            None => None,
+        };
         let read = read_blocks(
             config,
             &mut input,
             antenna_b.as_mut(),
             &byte_senders,
             &byte_spares,
+            recorder.as_ref().map(|(sender, _)| sender),
         );
         drop(byte_senders);
+        let recorded = recorder.map_or(Ok(()), |(sender, recorder)| {
+            drop(sender);
+            recorder.join().expect("recording thread panicked")
+        });
         let written = writer.join().expect("output thread panicked");
         let shown = shown.map_or(Ok(()), |shown| {
             shown.join().expect("window thread panicked")
         });
-        read.and(written).and(shown)
+        read.and(recorded).and(written).and(shown)
     })
+}
+
+fn antenna_b_path(path: &Path) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    path.with_file_name(format!("{stem}-b.cs16"))
+}
+
+fn record(files: Vec<File>, blocks: Receiver<Vec<Vec<u8>>>) -> io::Result<()> {
+    let mut files: Vec<_> = files
+        .into_iter()
+        .map(|file| BufWriter::with_capacity(1 << 20, file))
+        .collect();
+    for block in blocks {
+        for (file, data) in files.iter_mut().zip(&block) {
+            file.write_all(data)?;
+        }
+    }
+    for file in &mut files {
+        file.flush()?;
+    }
+    Ok(())
 }
 
 fn read_blocks(
@@ -163,6 +201,7 @@ fn read_blocks(
     mut antenna_b: Option<&mut impl Read>,
     senders: &[SyncSender<Block<u8>>],
     spares: &[Receiver<Vec<u8>>],
+    recorder: Option<&SyncSender<Vec<Vec<u8>>>>,
 ) -> io::Result<()> {
     let mut bytes = vec![0; BLOCK_BYTES];
     let mut pairs = 0u64;
@@ -201,6 +240,14 @@ fn read_blocks(
             let wait = deadline.saturating_duration_since(Instant::now());
             if !wait.is_zero() {
                 thread::sleep(wait);
+            }
+        }
+        if let Some(recorder) = recorder.filter(|_| complete > 0) {
+            let block = std::iter::once(bytes[..complete].to_vec())
+                .chain(block_b.clone())
+                .collect();
+            if recorder.send(block).is_err() {
+                return Err(io::Error::other("recording stopped"));
             }
         }
         if complete > 0 {

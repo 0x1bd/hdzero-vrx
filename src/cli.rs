@@ -15,8 +15,8 @@ pub const USAGE: &str = "Usage:
   hdzero-vrx dataset FRAMES.rgbx OUTPUT_DIR [--snr DB] [--fades PER_SECOND] [--seed N]
                      [--antennas N] [--echoes N] [--swing DB]
 
-Replay and stream also accept --msps 20|40, --offset-hz HZ, --network MODEL.pt [--widths 24,32,64,128]
-and --window.
+Replay and stream also accept --msps 20|40, --offset-hz HZ, --network MODEL.pt [--widths 24,32,64,128],
+--window and --record FILE.cs16 (antenna B goes to FILE-b.cs16).
 Replay and stream write raw RGBX to stdout, or show the pictures with --window.
 Synth writes a synthetic 720p60 VTX as 40 MS/s CS16 to stdout, from a test card or 960x720
 RGBX frames (looped), and with --truth the pictures it sent; score compares those with what
@@ -41,6 +41,7 @@ pub struct Config {
     pub realtime: bool,
     pub repair: bool,
     pub window: bool,
+    pub record: Option<PathBuf>,
     pub network: Option<PathBuf>,
     #[cfg_attr(not(feature = "network"), allow(dead_code))]
     pub widths: Vec<usize>,
@@ -134,6 +135,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
     let mut offset_hz: f64 = -1.98e6;
     let mut antenna_b = None;
     let mut network = None;
+    let mut record = None;
     let mut widths = vec![24, 32, 64, 128];
     while let Some(option) = args.next() {
         match option.to_str() {
@@ -152,6 +154,10 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
             }
             Some("--b") if source.is_some() => {
                 antenna_b = Some(args.next().ok_or("missing antenna B recording")?.into());
+                continue;
+            }
+            Some("--record") => {
+                record = Some(args.next().ok_or("missing recording file")?.into());
                 continue;
             }
             Some("--network") => {
@@ -210,6 +216,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
         realtime,
         repair,
         window,
+        record,
         network,
         widths,
         format,
