@@ -225,14 +225,19 @@ fn demodulate(
     let mut sent = (u64::MAX, 0);
     loop {
         blocks.clear();
-        for stream in &streams {
-            match stream.recv() {
-                Ok(block) => blocks.push(block),
-                Err(_) => return,
+        let ended = !streams.iter().all(|stream| match stream.recv() {
+            Ok(block) => {
+                blocks.push(block);
+                true
             }
-        }
-        ingress.record(blocks[0].pairs, blocks[0].arrived);
-        let samples: Vec<&[Complex32]> = blocks.iter().map(|block| &block.data[..]).collect();
+            Err(_) => false,
+        });
+        let samples: Vec<&[Complex32]> = if ended {
+            vec![&[]; streams.len()]
+        } else {
+            ingress.record(blocks[0].pairs, blocks[0].arrived);
+            blocks.iter().map(|block| &block.data[..]).collect()
+        };
         let mut open = true;
         demodulator.process_antennas(&samples, |cells, update| {
             if sent.0 != update.frame {
@@ -264,7 +269,7 @@ fn demodulate(
         for (block, spare) in blocks.drain(..).zip(&spares) {
             let _ = spare.send(block.data);
         }
-        if !open {
+        if !open || ended {
             return;
         }
     }

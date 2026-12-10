@@ -13,5 +13,5 @@ trap 'rm -rf "$work"' EXIT
 ffmpeg -loglevel error -nostdin -ss "$start" -i "$source_video" -an -frames:v "$frames" \
   -vf "scale=-2:720:flags=lanczos,crop=960:720" -f rawvideo -pix_fmt rgb0 "$work/frames.rgbx"
 "$binary" dataset "$work/frames.rgbx" "$output" --snr "$snr" --fades "$fades" --seed "$seed" \
-  --antennas "${ANTENNAS:-0}" --echoes "${ECHOES:-0}" 2>/dev/null
+  --antennas "${ANTENNAS:-0}" --echoes "${ECHOES:-0}" --swing "${SWING:-0}" 2>/dev/null
 echo "$snr $fades" > "$output/channel.txt"

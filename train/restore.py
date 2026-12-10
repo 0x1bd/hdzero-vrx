@@ -157,11 +157,67 @@ class Compact(nn.Module):
         return received + F.pixel_shuffle(self.out(x), s)
 
 
+def warp(picture, flow):
+    n, _, h, w = picture.shape
+    ys, xs = torch.meshgrid(
+        torch.linspace(-1 + 1 / h, 1 - 1 / h, h, device=picture.device),
+        torch.linspace(-1 + 1 / w, 1 - 1 / w, w, device=picture.device),
+        indexing="ij",
+    )
+    grid = torch.stack([xs + flow[:, 0] * (2 / w), ys + flow[:, 1] * (2 / h)], -1)
+    return F.grid_sample(picture, grid.to(picture.dtype), padding_mode="border", align_corners=False)
+
+
+class Aligned(nn.Module):
+    def __init__(self, restorer, widths=(32, 48, 64)):
+        super().__init__()
+        self.restorer = restorer
+        inputs = 6 * 4 + 4
+        self.encoders = nn.ModuleList()
+        for w in widths:
+            self.encoders.append(block(inputs, w))
+            inputs = w
+        self.ups = nn.ModuleList()
+        self.decoders = nn.ModuleList()
+        for w in reversed(widths[:-1]):
+            self.ups.append(nn.ConvTranspose2d(inputs, w, 2, stride=2))
+            self.decoders.append(block(2 * w, w))
+            inputs = w
+        self.out = nn.Conv2d(inputs, 2, 3, padding=1)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+        self.flow = None
+
+    def motion(self, received, risk, previous):
+        x = torch.cat(
+            [
+                F.pixel_unshuffle(F.avg_pool2d(received, 4), 2),
+                F.pixel_unshuffle(F.avg_pool2d(previous, 4), 2),
+                F.avg_pool2d(risk, 8),
+            ],
+            1,
+        )
+        skips = []
+        for index, encoder in enumerate(self.encoders):
+            if index:
+                x = F.max_pool2d(x, 2, ceil_mode=True)
+            x = encoder(x)
+            skips.append(x)
+        for up, decoder, skip in zip(self.ups, self.decoders, reversed(skips[:-1])):
+            x = decoder(torch.cat([up(x)[..., : skip.shape[2], : skip.shape[3]], skip], 1))
+        return F.interpolate(self.out(x) * 8, scale_factor=8, mode="bilinear", align_corners=False)
+
+    def forward(self, received, risk, previous):
+        self.flow = self.motion(received, risk, previous).float()
+        return self.restorer(received, risk, warp(previous.float(), self.flow).to(previous.dtype))
+
+
 def build(arch):
     kind, *rest = arch.split(":")
     if kind == "unet":
         return Restorer(int(rest[0]))
-    return Compact(int(rest[0]), [int(w) for w in rest[1].split(",")])
+    compact = Compact(int(rest[0]), [int(w) for w in rest[1].split(",")])
+    return Aligned(compact) if kind == "aligned" else compact
 
 
 def cost(model, device="cuda"):
