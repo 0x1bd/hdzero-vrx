@@ -17,6 +17,15 @@ const SEARCH_WIDTH: (f64, f64) = (3.5, 6.5);
 const LOCK_WINDOW: f64 = 30.0;
 const MAX_MISSES: u32 = 60;
 const LEVEL_RATE: f32 = 0.05;
+const LEVEL_OUTLIER: f32 = 0.25;
+const PORCH_US: f64 = 1.4;
+const REFINE: usize = 12;
+const MAX_OUTLIERS: u32 = 30;
+const PHASE_GAIN: f64 = 0.15;
+const FREQUENCY_GAIN: f64 = 0.002;
+const PULSE_US: f64 = 4.5;
+const MATCH: f64 = 0.5;
+const BACK_PORCH_US: (f64, f64) = (5.0, 7.5);
 const REFERENCE_DB: f32 = 3.0;
 const ALIGN_RATE: f32 = 0.25;
 const ALIGN_CHUNK: usize = 64;
@@ -26,6 +35,7 @@ const MAX_STEP: f32 = 1.0;
 const VIDEO_TAPS: usize = 63;
 const CHROMA_CYCLES: f64 = 4.0;
 const FIELD_SLACK: usize = 12;
+const LEVEL_WINDOW: usize = 80_000;
 
 struct Fir {
     taps: Vec<f32>,
@@ -156,6 +166,8 @@ pub struct Decoder {
     carrier: Vec<Complex32>,
     colour_line: Option<usize>,
     colour: Vec<(f32, f32)>,
+    sums: Vec<f64>,
+    outliers: u32,
     frame: Vec<u8>,
     pub fields: u64,
 }
@@ -195,6 +207,8 @@ impl Decoder {
             carrier: Vec::new(),
             colour_line: None,
             colour: vec![(0.0, 0.0); WIDTH],
+            sums: Vec::new(),
+            outliers: 0,
             frame: vec![0; WIDTH * HEIGHT * 4],
             fields: 0,
         }
@@ -240,7 +254,10 @@ impl Decoder {
         self.mixer /= self.mixer.norm();
         self.lowpass.run(self.raw.iter().copied(), &mut self.video);
         let open = self.run(&mut emit);
-        let keep = self.cursor.saturating_sub(self.base).saturating_sub(4096) as usize;
+        let keep = self
+            .cursor
+            .saturating_sub(self.base)
+            .saturating_sub(LEVEL_WINDOW as u64) as usize;
         if keep > 1 << 16 {
             self.video.drain(..keep);
             self.base += keep as u64;
@@ -272,16 +289,20 @@ impl Decoder {
     }
 
     fn run(&mut self, emit: &mut impl FnMut(&[u8]) -> bool) -> bool {
-        if self.levels.is_none() {
-            if self.video.len() < 80_000 {
+        if self.next.is_none() {
+            if self.video.len() < LEVEL_WINDOW {
                 return true;
             }
-            let mut sorted: Vec<f32> = self.video.iter().step_by(4).copied().collect();
+            let mut sorted: Vec<f32> = self.video[self.video.len() - LEVEL_WINDOW..]
+                .iter()
+                .step_by(4)
+                .copied()
+                .collect();
             sorted.sort_unstable_by(f32::total_cmp);
             let low = sorted[sorted.len() / 100];
             let high = sorted[sorted.len() * 99 / 100];
             self.levels = Some((low, low + 0.29 * (high - low)));
-            self.cursor = self.base + 1;
+            self.cursor = self.cursor.max(self.base + 1);
         }
         loop {
             let Some(next) = self.next else {
@@ -299,9 +320,9 @@ impl Decoder {
                     let error = edge - next;
                     self.misses = 0;
                     let nominal = samples(self.standard.line_us);
-                    self.period =
-                        (self.period + 0.01 * error).clamp(0.99 * nominal, 1.01 * nominal);
-                    next + 0.6 * error
+                    self.period = (self.period + FREQUENCY_GAIN * error)
+                        .clamp(0.99 * nominal, 1.01 * nominal);
+                    next + PHASE_GAIN * error
                 }
                 None => {
                     self.misses += 1;
@@ -380,10 +401,15 @@ impl Decoder {
         false
     }
 
-    fn find_edge(&self, expected: f64) -> Option<f64> {
+    fn find_edge(&mut self, expected: f64) -> Option<f64> {
+        let coarse = self.matched(expected)?;
+        Some(self.crossing(expected, coarse).unwrap_or(coarse))
+    }
+
+    fn crossing(&self, expected: f64, coarse: f64) -> Option<f64> {
         let threshold = self.threshold();
-        let from = (expected - LOCK_WINDOW).max(self.base as f64 + 1.0) as u64;
-        let to = (expected + LOCK_WINDOW) as u64;
+        let from = (coarse - REFINE as f64).max(self.base as f64 + 1.0) as u64;
+        let to = (coarse + REFINE as f64) as u64;
         let mut best: Option<f64> = None;
         for n in from..to {
             let i = (n - self.base) as usize;
@@ -402,7 +428,58 @@ impl Decoder {
         best
     }
 
+    fn matched(&mut self, expected: f64) -> Option<f64> {
+        let (sync, blank) = self.levels?;
+        let porch = samples(PORCH_US) as usize;
+        let pulse = samples(PULSE_US) as usize;
+        let from = (expected - LOCK_WINDOW).round() as u64;
+        let to = (expected + LOCK_WINDOW).round() as u64;
+        if from < self.base + porch as u64 {
+            return None;
+        }
+        let first = (from - self.base) as usize - porch;
+        let back = (
+            samples(BACK_PORCH_US.0) as usize,
+            samples(BACK_PORCH_US.1) as usize,
+        );
+        let last = (to - self.base) as usize + back.1;
+        self.sums.clear();
+        self.sums.push(0.0);
+        let mut total = 0.0f64;
+        for &value in &self.video[first..last] {
+            total += f64::from(value);
+            self.sums.push(total);
+        }
+        let mean = |a: usize, b: usize| (self.sums[b] - self.sums[a]) / (b - a) as f64;
+        let score = |k: usize| -mean(k + porch, k + porch + pulse);
+        let count = (to - from) as usize;
+        let best = (0..count).max_by(|&a, &b| score(a).total_cmp(&score(b)))?;
+        let bottom = -score(best);
+        let edge = best + porch;
+        let dip = mean(best, edge).min(mean(edge + back.0, edge + back.1)) - bottom;
+        if dip < MATCH * f64::from(blank - sync) {
+            return None;
+        }
+        Some((from + best as u64) as f64)
+    }
+
     fn line(&mut self, start: f64, emit: &mut impl FnMut(&[u8]) -> bool) -> bool {
+        let sync = self.mean(start + samples(1.0), start + samples(4.0));
+        let blank = self.mean(start + samples(8.1), start + samples(9.0));
+        if let Some((old_sync, old_blank)) = &mut self.levels {
+            let limit = LEVEL_OUTLIER * (*old_blank - *old_sync);
+            if (sync - *old_sync).abs() < limit && (blank - *old_blank).abs() < limit {
+                *old_sync += LEVEL_RATE * (sync - *old_sync);
+                *old_blank += LEVEL_RATE * (blank - *old_blank);
+                self.outliers = 0;
+            } else if blank - sync > 0.5 * (*old_blank - *old_sync) {
+                self.outliers += 1;
+                if self.outliers > MAX_OUTLIERS {
+                    (*old_sync, *old_blank) = (sync, blank);
+                    self.outliers = 0;
+                }
+            }
+        }
         let threshold = self.threshold();
         let a = (start.round() as u64 - self.base) as usize;
         let low = self.video[a..a + self.period as usize]
@@ -436,12 +513,6 @@ impl Decoder {
         }
         self.vertical = 0;
         self.field_line += 1;
-        let sync = self.mean(start + samples(1.0), start + samples(4.0));
-        let blank = self.mean(start + samples(8.1), start + samples(9.0));
-        if let Some((old_sync, old_blank)) = &mut self.levels {
-            *old_sync += LEVEL_RATE * (sync - *old_sync);
-            *old_blank += LEVEL_RATE * (blank - *old_blank);
-        }
         let standard = self.standard;
         let line = self.field_line.wrapping_sub(standard.first_active);
         if line < standard.active_lines {
