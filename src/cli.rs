@@ -15,8 +15,9 @@ pub const USAGE: &str = "Usage:
   hdzero-vrx dataset FRAMES.rgbx OUTPUT_DIR [--snr DB] [--fades PER_SECOND] [--seed N]
                      [--antennas N] [--echoes N] [--swing DB]
 
-Replay and stream also accept --msps 20|40, --offset-hz HZ and --network MODEL.pt [--widths 24,32,64,128].
-Replay and stream write raw RGBX to stdout.
+Replay and stream also accept --msps 20|40, --offset-hz HZ, --network MODEL.pt [--widths 24,32,64,128]
+and --window.
+Replay and stream write raw RGBX to stdout, or show the pictures with --window.
 Synth writes a synthetic 720p60 VTX as 40 MS/s CS16 to stdout, from a test card or 960x720
 RGBX frames (looped), and with --truth the pictures it sent; score compares those with what
 a receiver decoded (--aligned writes the sent picture matched to each decoded one).";
@@ -39,6 +40,7 @@ pub struct Config {
     pub antenna_b: Option<PathBuf>,
     pub realtime: bool,
     pub repair: bool,
+    pub window: bool,
     pub network: Option<PathBuf>,
     #[cfg_attr(not(feature = "network"), allow(dead_code))]
     pub widths: Vec<usize>,
@@ -127,6 +129,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
     let mut format = Format::Standard720p60;
     let mut realtime = false;
     let mut repair = false;
+    let mut window = false;
     let mut input_msps = None;
     let mut offset_hz: f64 = -1.98e6;
     let mut antenna_b = None;
@@ -141,6 +144,10 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
             }
             Some("--repair") => {
                 repair = true;
+                continue;
+            }
+            Some("--window") => {
+                window = true;
                 continue;
             }
             Some("--b") if source.is_some() => {
@@ -202,6 +209,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
         antenna_b,
         realtime,
         repair,
+        window,
         network,
         widths,
         format,

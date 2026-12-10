@@ -9,6 +9,7 @@ mod network;
 mod score;
 mod synth;
 mod video;
+mod window;
 
 use std::fs::File;
 use std::io::{self, IsTerminal, Read, Write};
@@ -62,7 +63,7 @@ fn receive(
     config: &Config,
     mut input: impl Read,
     mut antenna_b: Option<impl Read>,
-    output: impl Write + Send,
+    output: Option<impl Write + Send>,
     processor: impl ImageProcessor + Send,
 ) -> io::Result<()> {
     let layout = config.format.layout();
@@ -77,12 +78,21 @@ fn receive(
         let (update_sender, updates) = sync_channel::<Update>(QUEUE);
         let (cell_spares_sender, cell_spares) = channel::<Vec<u8>>();
         let status = &status;
+        let (preview, shown) = if config.window {
+            let columns = 1 + usize::from(config.network.is_some());
+            let (preview, display) = window::open(layout.width, layout.height, columns);
+            let shown = scope.spawn(move || display.run(|| *status.lock().unwrap()));
+            (Some(preview), Some(shown))
+        } else {
+            (None, None)
+        };
         let writer = scope.spawn(move || {
             write_frames(
                 config,
                 updates,
                 cell_spares_sender,
                 output,
+                preview,
                 processor,
                 status,
             )
@@ -140,7 +150,10 @@ fn receive(
         );
         drop(byte_senders);
         let written = writer.join().expect("output thread panicked");
-        read.and(written)
+        let shown = shown.map_or(Ok(()), |shown| {
+            shown.join().expect("window thread panicked")
+        });
+        read.and(written).and(shown)
     })
 }
 
@@ -285,7 +298,8 @@ fn write_frames(
     config: &Config,
     updates: Receiver<Update>,
     spares: Sender<Vec<u8>>,
-    mut output: impl Write,
+    mut output: Option<impl Write>,
+    mut preview: Option<window::Preview>,
     mut processor: impl ImageProcessor,
     status: &Status,
 ) -> io::Result<()> {
@@ -346,6 +360,9 @@ fn write_frames(
                 }
             }
             let decoded = Instant::now();
+            if let Some(preview) = &mut preview {
+                preview.draw(0, &pixels);
+            }
             let mut frame = Frame {
                 pixels: &mut pixels,
                 layout,
@@ -356,7 +373,17 @@ fn write_frames(
             };
             processor.process(&mut frame);
             let processed = Instant::now();
-            output.write_all(&frame.pixels[..frame.layout.frame_bytes()])?;
+            if let Some(output) = &mut output {
+                output.write_all(&frame.pixels[..frame.layout.frame_bytes()])?;
+            }
+            if let Some(preview) = &mut preview {
+                if config.network.is_some() {
+                    preview.draw(1, frame.pixels);
+                }
+                if !preview.show() {
+                    break;
+                }
+            }
             let done = Instant::now();
             latencies.record([
                 done - frame.first_input,
@@ -372,7 +399,9 @@ fn write_frames(
             report_at = now + Duration::from_secs(1);
         }
     }
-    output.flush()?;
+    if let Some(output) = &mut output {
+        output.flush()?;
+    }
     report(&mut latencies, &repair);
     if latencies.frames == 0 {
         return Err(io::Error::other("no HDZero frames decoded"));
@@ -416,7 +445,8 @@ fn run(command: Command) -> io::Result<()> {
         return dataset::run(config);
     }
     let stdout = io::stdout();
-    if stdout.is_terminal() {
+    let windowed = matches!(&command, Command::Iq(config) if config.window);
+    if !windowed && stdout.is_terminal() {
         return Err(io::Error::other(
             "pipe or redirect stdout for raw RGBX or CS16 output",
         ));
@@ -425,6 +455,7 @@ fn run(command: Command) -> io::Result<()> {
     match command {
         Command::Iq(config) => {
             let processor = processor(&config)?;
+            let output = (!config.window).then_some(output);
             match &config.source {
                 Some(path) => {
                     let antenna_b = config.antenna_b.as_ref().map(File::open).transpose()?;

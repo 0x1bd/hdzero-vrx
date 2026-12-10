@@ -1,13 +1,14 @@
 use std::path::Path;
 
+use burn::module::{ModuleMapper, Param};
 use burn::nn::PaddingConfig2d;
 use burn::nn::conv::{Conv2d, Conv2dConfig, ConvTranspose2d, ConvTranspose2dConfig};
 use burn::prelude::*;
 use burn::store::{ModuleSnapshot, PytorchStore};
-use burn::tensor::TensorData;
 use burn::tensor::activation::leaky_relu;
 use burn::tensor::module::max_pool2d;
 use burn::tensor::ops::MaxPoolOptions;
+use burn::tensor::{FloatDType, TensorData};
 
 use crate::hdzero::Layout;
 use crate::video::{Frame, ImageProcessor};
@@ -120,6 +121,14 @@ impl Compact {
     }
 }
 
+struct Half;
+
+impl ModuleMapper for Half {
+    fn map_float<const D: usize>(&mut self, param: Param<Tensor<D>>) -> Param<Tensor<D>> {
+        param.map(|tensor| tensor.cast(FloatDType::F16))
+    }
+}
+
 pub struct Restorer {
     network: Compact,
     device: Device,
@@ -140,6 +149,7 @@ impl Restorer {
         network
             .load_from(&mut store)
             .map_err(|error| format!("{}: {error}", path.display()))?;
+        let network = network.map(&mut Half);
         Ok(Self {
             network,
             device,
@@ -164,6 +174,7 @@ impl Restorer {
             .repeat_dim(3, 4)
             .repeat_dim(5, 4)
             .reshape([1, 4, rows * 4, columns * 4])
+            .cast(FloatDType::F16)
     }
 }
 
@@ -182,7 +193,8 @@ impl ImageProcessor for Restorer {
             }
         }
         let received =
-            Tensor::<4>::from_data(TensorData::new(planes, [1, 3, height, width]), &self.device);
+            Tensor::<4>::from_data(TensorData::new(planes, [1, 3, height, width]), &self.device)
+                .cast(FloatDType::F16);
         let risk = self.risk(frame.risk, height / 8, width / 8);
         let previous = match self.previous.take() {
             Some(previous) if !frame.fresh => previous,
@@ -190,7 +202,10 @@ impl ImageProcessor for Restorer {
         };
         let output = self.network.forward(received, risk, previous);
         self.previous = Some(output.clone());
-        let output = output.permute([0, 2, 3, 1]).into_data();
+        let output = output
+            .permute([0, 2, 3, 1])
+            .cast(FloatDType::F32)
+            .into_data();
         let values = output.as_slice::<f32>().expect("f32 output");
         for (pixel, value) in frame.pixels[..bytes]
             .chunks_exact_mut(4)
