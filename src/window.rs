@@ -109,7 +109,9 @@ impl Display {
             }
             let now = Instant::now();
             if now >= title_at {
-                window.set_title(&format!("hdzero-vrx: {} | {shown} fps", status()));
+                let line = format!("{} | {shown} fps", status());
+                eprintln!("{line}");
+                window.set_title(&format!("hdzero-vrx: {line}"));
                 shown = 0;
                 title_at = now + Duration::from_secs(1);
             }

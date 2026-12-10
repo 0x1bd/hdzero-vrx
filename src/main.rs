@@ -9,6 +9,7 @@ mod latency;
 mod network;
 mod recording;
 mod score;
+mod soapy;
 mod synth;
 mod video;
 mod window;
@@ -555,6 +556,19 @@ fn run(command: Command) -> io::Result<()> {
     }
     let output = File::from(stdout.as_fd().try_clone_to_owned()?);
     match command {
+        Command::Iq(config) if config.analog && config.live.is_some() => {
+            let output = (!config.window).then_some(output);
+            let mut antennas = live(&config)?.into_iter();
+            let input = antennas.next().unwrap();
+            analog::receive(&config, input, antennas.next(), output)
+        }
+        Command::Iq(config) if config.live.is_some() => {
+            let processor = processor(&config)?;
+            let output = (!config.window).then_some(output);
+            let mut antennas = live(&config)?.into_iter();
+            let input = antennas.next().unwrap();
+            receive(&config, input, antennas.next(), output, processor)
+        }
         Command::Iq(config) if config.analog => {
             let output = (!config.window).then_some(output);
             match &config.source {
@@ -591,6 +605,21 @@ fn run(command: Command) -> io::Result<()> {
         Command::Synth(config) => synth::run(&config, output),
         Command::Score { .. } | Command::Dataset(_) => unreachable!(),
     }
+}
+
+fn live(config: &cli::Config) -> io::Result<Vec<recording::Prefetch>> {
+    let live = config.live.as_ref().unwrap();
+    let rate = f64::from(config.input_msps) * 1e6;
+    eprintln!(
+        "live {:.1} MHz, gain {} dB, {} antenna(s)",
+        live.mhz, live.gain_db, live.antennas
+    );
+    soapy::open(soapy::Tuning {
+        centre_hz: live.mhz * 1e6 - config.offset_hz,
+        rate,
+        gain_db: live.gain_db,
+        antennas: live.antennas,
+    })
 }
 
 fn main() -> ExitCode {

@@ -103,6 +103,14 @@ pub struct Prefetch {
     at: usize,
 }
 
+pub fn chunks(chunks: Receiver<io::Result<Vec<u8>>>) -> Prefetch {
+    Prefetch {
+        chunks,
+        chunk: Vec::new(),
+        at: 0,
+    }
+}
+
 pub fn prefetch(mut inner: impl Read + Send + 'static) -> Prefetch {
     let (sender, chunks) = sync_channel(64);
     thread::spawn(move || {
@@ -124,11 +132,7 @@ pub fn prefetch(mut inner: impl Read + Send + 'static) -> Prefetch {
             }
         }
     });
-    Prefetch {
-        chunks,
-        chunk: Vec::new(),
-        at: 0,
-    }
+    self::chunks(chunks)
 }
 
 impl Read for Prefetch {

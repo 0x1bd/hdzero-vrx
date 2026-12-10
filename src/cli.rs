@@ -8,6 +8,7 @@ use crate::synth::SynthConfig;
 pub const USAGE: &str = "Usage:
   hdzero-vrx replay FILE.cs16 [--b FILE-b.cs16] [--realtime] [--repair] [--format 720p60-standard|720p60-nano|540p90|540p60]
   hdzero-vrx stream [--repair] [--format 720p60-standard|720p60-nano|540p90|540p60]
+  hdzero-vrx live MHZ [--gain DB] [--antennas 1|2] [--repair] [--format ...]
   hdzero-vrx synth [--seconds S] [--snr DB] [--offset-hz HZ] [--ppm PPM] [--seed N]
                    [--fades PER_SECOND] [--fade-ms MS] [--fade-db DB]
                    [--scene card|flight] [--picture FRAMES.rgbx] [--truth SENT.rgbx]
@@ -15,7 +16,8 @@ pub const USAGE: &str = "Usage:
   hdzero-vrx dataset FRAMES.rgbx OUTPUT_DIR [--snr DB] [--fades PER_SECOND] [--seed N]
                      [--antennas N] [--echoes N] [--swing DB]
 
-Replay and stream also accept --analog (FM PAL/NTSC instead of HDZero, 20 MS/s by default), --msps 20|40, --offset-hz HZ, --network MODEL.pt [--widths 24,32,64,128],
+Live receives from an RTL8812BU through SoapySDR (driver=wsdr) at fixed gain (default 12 dB).
+Replay, live and stream also accept --analog (FM PAL/NTSC instead of HDZero, 20 MS/s by default), --msps 20|40, --offset-hz HZ, --network MODEL.pt [--widths 24,32,64,128],
 --window and --record NAME (writes NAME.cs16.zst and, with two antennas, NAME-b.cs16.zst;
 replay reads these directly).
 Replay and stream write raw RGBX to stdout, or show the pictures with --window.
@@ -36,8 +38,15 @@ pub enum Command {
     },
 }
 
+pub struct Live {
+    pub mhz: f64,
+    pub gain_db: f64,
+    pub antennas: usize,
+}
+
 pub struct Config {
     pub source: Option<PathBuf>,
+    pub live: Option<Live>,
     pub antenna_b: Option<PathBuf>,
     pub realtime: bool,
     pub repair: bool,
@@ -125,7 +134,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
             }
             return Ok(Some(Command::Dataset(config)));
         }
-        Some("stream") => None,
+        Some("stream" | "live") => None,
         _ => return Err(format!("unknown mode {}", mode.to_string_lossy())),
     };
 
@@ -140,6 +149,25 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
     let mut network = None;
     let mut record = None;
     let mut widths = vec![24, 32, 64, 128];
+    let mut live = None;
+    if mode == "live" {
+        let mhz = args
+            .next()
+            .and_then(|value| value.into_string().ok())
+            .ok_or("missing frequency in MHz")?;
+        if mhz == "--help" || mhz == "-h" {
+            return Ok(None);
+        }
+        let mhz: f64 = mhz.parse().map_err(|_| "invalid frequency")?;
+        if !(2300.0..=6200.0).contains(&mhz) {
+            return Err("frequency must be between 2300 and 6200 MHz".into());
+        }
+        live = Some(Live {
+            mhz,
+            gain_db: 12.0,
+            antennas: 2,
+        });
+    }
     while let Some(option) = args.next() {
         match option.to_str() {
             Some("-h" | "--help") => return Ok(None),
@@ -172,6 +200,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
                 continue;
             }
             Some("--format" | "--msps" | "--offset-hz" | "--widths") => {}
+            Some("--gain" | "--antennas") if live.is_some() => {}
             _ => return Err(format!("unknown option {}", option.to_string_lossy())),
         }
         let value = args
@@ -197,6 +226,25 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
             }
             Some("--offset-hz") => {
                 offset_hz = Some(value.parse().map_err(|_| "invalid carrier offset")?);
+            }
+            Some("--gain") => {
+                let gain: f64 = value.parse().map_err(|_| "invalid gain")?;
+                if !(0.0..=49.0).contains(&gain) {
+                    return Err("gain must be between 0 and 49 dB".into());
+                }
+                if let Some(live) = &mut live {
+                    live.gain_db = gain;
+                }
+            }
+            Some("--antennas") => {
+                let antennas = match value.as_str() {
+                    "1" => 1,
+                    "2" => 2,
+                    _ => return Err("antennas must be 1 or 2".into()),
+                };
+                if let Some(live) = &mut live {
+                    live.antennas = antennas;
+                }
             }
             Some("--widths") => {
                 widths = value
@@ -227,6 +275,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
     }
     Ok(Some(Command::Iq(Config {
         source,
+        live,
         antenna_b,
         realtime,
         repair,

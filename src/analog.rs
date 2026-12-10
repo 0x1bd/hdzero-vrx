@@ -168,6 +168,7 @@ pub struct Decoder {
     colour: Vec<(f32, f32)>,
     sums: Vec<f64>,
     outliers: u32,
+    surveyed: u64,
     frame: Vec<u8>,
     pub fields: u64,
 }
@@ -209,6 +210,7 @@ impl Decoder {
             colour: vec![(0.0, 0.0); WIDTH],
             sums: Vec::new(),
             outliers: 0,
+            surveyed: 0,
             frame: vec![0; WIDTH * HEIGHT * 4],
             fields: 0,
         }
@@ -289,10 +291,11 @@ impl Decoder {
     }
 
     fn run(&mut self, emit: &mut impl FnMut(&[u8]) -> bool) -> bool {
-        if self.next.is_none() {
-            if self.video.len() < LEVEL_WINDOW {
-                return true;
-            }
+        if self.next.is_none()
+            && self.end() >= self.surveyed + LEVEL_WINDOW as u64
+            && self.video.len() >= LEVEL_WINDOW
+        {
+            self.surveyed = self.end();
             let mut sorted: Vec<f32> = self.video[self.video.len() - LEVEL_WINDOW..]
                 .iter()
                 .step_by(4)
@@ -303,6 +306,9 @@ impl Decoder {
             let high = sorted[sorted.len() * 99 / 100];
             self.levels = Some((low, low + 0.29 * (high - low)));
             self.cursor = self.cursor.max(self.base + 1);
+        }
+        if self.levels.is_none() {
+            return true;
         }
         loop {
             let Some(next) = self.next else {

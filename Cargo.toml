@@ -9,6 +9,7 @@ rustfft = "6.4.1"
 burn = { version = "0.22.1", default-features = false, features = ["std", "vulkan", "pytorch", "fusion", "autotune"], optional = true }
 minifb = "0.29.1"
 zstd = { version = "0.14.5", default-features = false }
+soapysdr = { version = "0.5", default-features = false }
 
 [features]
 network = ["dep:burn"]
