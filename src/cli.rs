@@ -16,7 +16,8 @@ pub const USAGE: &str = "Usage:
                      [--antennas N] [--echoes N] [--swing DB]
 
 Replay and stream also accept --msps 20|40, --offset-hz HZ, --network MODEL.pt [--widths 24,32,64,128],
---window and --record FILE.cs16 (antenna B goes to FILE-b.cs16).
+--window and --record NAME (writes NAME.cs16.zst and, with two antennas, NAME-b.cs16.zst;
+replay reads these directly).
 Replay and stream write raw RGBX to stdout, or show the pictures with --window.
 Synth writes a synthetic 720p60 VTX as 40 MS/s CS16 to stdout, from a test card or 960x720
 RGBX frames (looped), and with --truth the pictures it sent; score compares those with what
@@ -157,7 +158,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
                 continue;
             }
             Some("--record") => {
-                record = Some(args.next().ok_or("missing recording file")?.into());
+                record = Some(args.next().ok_or("missing recording name")?.into());
                 continue;
             }
             Some("--network") => {

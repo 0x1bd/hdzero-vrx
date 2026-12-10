@@ -150,6 +150,13 @@ impl Restorer {
             .load_from(&mut store)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         let network = network.map(&mut Half);
+        let (width, height) = (layout.width, layout.height);
+        let blank = Tensor::<4>::zeros([1, 3, height, width], &device).cast(FloatDType::F16);
+        let risk = Tensor::<4>::zeros([1, 4, height / 2, width / 2], &device).cast(FloatDType::F16);
+        let _ = network
+            .forward(blank.clone(), risk, blank)
+            .cast(FloatDType::F32)
+            .into_data();
         Ok(Self {
             network,
             device,

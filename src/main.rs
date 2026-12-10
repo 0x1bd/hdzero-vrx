@@ -6,24 +6,24 @@ mod hdzero;
 mod latency;
 #[cfg(feature = "network")]
 mod network;
+mod recording;
 mod score;
 mod synth;
 mod video;
 mod window;
 
 use std::fs::File;
-use std::io::{self, BufWriter, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::ops::Range;
 use std::os::fd::AsFd;
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, SyncSender, channel, sync_channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use cli::{Command, Config};
-use hdzero::{CellQuality, Demodulator, PictureDecoder, Repair, Resampler, risk_map};
+use hdzero::{CellQuality, Demodulator, PictureDecoder, Repair, RepairStats, Resampler, risk_map};
 use latency::{IngressClock, Latencies};
 use rustfft::num_complex::Complex32;
 use video::{Frame, ImageProcessor, Passthrough};
@@ -87,11 +87,16 @@ fn receive(
         } else {
             (None, None)
         };
+        let (picture_sender, pictures) = sync_channel::<Picture>(1);
+        let (buffer_sender, buffers) = channel::<(Vec<u8>, Vec<f32>)>();
+        scope.spawn(move || {
+            decode_frames(config, updates, cell_spares_sender, picture_sender, buffers)
+        });
         let writer = scope.spawn(move || {
-            write_frames(
+            present_frames(
                 config,
-                updates,
-                cell_spares_sender,
+                pictures,
+                buffer_sender,
                 output,
                 preview,
                 processor,
@@ -142,30 +147,33 @@ fn receive(
             )
         });
 
-        let recorder = match &config.record {
-            Some(path) => {
-                let mut files = vec![File::create(path)?];
-                if antenna_b.is_some() {
-                    files.push(File::create(antenna_b_path(path))?);
-                }
-                let (sender, blocks) = sync_channel::<Vec<Vec<u8>>>(4 * QUEUE);
-                Some((sender, scope.spawn(move || record(files, blocks))))
+        let mut recorder_senders = Vec::new();
+        let mut recorders = Vec::new();
+        if let Some(name) = &config.record {
+            for path in &recording::paths(name)[..antennas] {
+                let mut writer = recording::Writer::create(path)?;
+                let (sender, blocks) = sync_channel::<Vec<u8>>(4 * QUEUE);
+                recorder_senders.push(sender);
+                recorders.push(scope.spawn(move || {
+                    for block in blocks {
+                        writer.write(&block)?;
+                    }
+                    writer.finish()
+                }));
             }
-            None => None,
-        };
+        }
         let read = read_blocks(
             config,
             &mut input,
             antenna_b.as_mut(),
             &byte_senders,
             &byte_spares,
-            recorder.as_ref().map(|(sender, _)| sender),
+            recorder_senders,
         );
         drop(byte_senders);
-        let recorded = recorder.map_or(Ok(()), |(sender, recorder)| {
-            drop(sender);
-            recorder.join().expect("recording thread panicked")
-        });
+        let recorded = recorders
+            .into_iter()
+            .try_for_each(|recorder| recorder.join().expect("recording thread panicked"));
         let written = writer.join().expect("output thread panicked");
         let shown = shown.map_or(Ok(()), |shown| {
             shown.join().expect("window thread panicked")
@@ -174,34 +182,13 @@ fn receive(
     })
 }
 
-fn antenna_b_path(path: &Path) -> PathBuf {
-    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-    path.with_file_name(format!("{stem}-b.cs16"))
-}
-
-fn record(files: Vec<File>, blocks: Receiver<Vec<Vec<u8>>>) -> io::Result<()> {
-    let mut files: Vec<_> = files
-        .into_iter()
-        .map(|file| BufWriter::with_capacity(1 << 20, file))
-        .collect();
-    for block in blocks {
-        for (file, data) in files.iter_mut().zip(&block) {
-            file.write_all(data)?;
-        }
-    }
-    for file in &mut files {
-        file.flush()?;
-    }
-    Ok(())
-}
-
 fn read_blocks(
     config: &Config,
     input: &mut impl Read,
     mut antenna_b: Option<&mut impl Read>,
     senders: &[SyncSender<Block<u8>>],
     spares: &[Receiver<Vec<u8>>],
-    recorder: Option<&SyncSender<Vec<Vec<u8>>>>,
+    recorders: Vec<SyncSender<Vec<u8>>>,
 ) -> io::Result<()> {
     let mut bytes = vec![0; BLOCK_BYTES];
     let mut pairs = 0u64;
@@ -242,12 +229,12 @@ fn read_blocks(
                 thread::sleep(wait);
             }
         }
-        if let Some(recorder) = recorder.filter(|_| complete > 0) {
-            let block = std::iter::once(bytes[..complete].to_vec())
-                .chain(block_b.clone())
-                .collect();
-            if recorder.send(block).is_err() {
-                return Err(io::Error::other("recording stopped"));
+        if complete > 0 {
+            let blocks = std::iter::once(&bytes[..complete]).chain(block_b.as_deref());
+            for (recorder, data) in recorders.iter().zip(blocks) {
+                if recorder.send(data.to_vec()).is_err() {
+                    return Err(io::Error::other("recording stopped"));
+                }
             }
         }
         if complete > 0 {
@@ -341,31 +328,95 @@ fn demodulate(
     }
 }
 
-fn write_frames(
+struct Picture {
+    pixels: Vec<u8>,
+    risk: Vec<f32>,
+    fresh: bool,
+    first_input: Instant,
+    last_input: Instant,
+    decoded: Instant,
+    repair: Option<RepairStats>,
+}
+
+fn decode_frames(
     config: &Config,
     updates: Receiver<Update>,
     spares: Sender<Vec<u8>>,
-    mut output: Option<impl Write>,
-    mut preview: Option<window::Preview>,
-    mut processor: impl ImageProcessor,
-    status: &Status,
-) -> io::Result<()> {
+    pictures: SyncSender<Picture>,
+    buffers: Receiver<(Vec<u8>, Vec<f32>)>,
+) {
     let layout = config.format.layout();
     let picture_decoder = PictureDecoder::new(layout);
     let mut repair = config.repair.then(|| Repair::new(layout));
     let gap = 4 * u64::from(layout.ofdm_msps) * 1_000_000 / layout.fps as u64;
     let mut previous_frame = None;
     let mut pixels = vec![0; layout.frame_bytes()];
-    let mut risk = Vec::new();
     let mut cells = Vec::with_capacity(layout.picture_cells());
     let mut frame_id = u64::MAX;
+    for update in updates {
+        if update.frame != frame_id {
+            frame_id = update.frame;
+            cells.clear();
+        }
+        cells.truncate(update.offset);
+        cells.extend_from_slice(&update.cells);
+        let _ = spares.send(update.cells);
+        if repair.is_none() {
+            picture_decoder.decode_rows(&cells, &mut pixels, update.rows);
+        }
+        let Some(completed) = update.completed else {
+            continue;
+        };
+        let first = completed.first_sample;
+        let fresh = previous_frame.is_none_or(|previous: u64| first.saturating_sub(previous) > gap);
+        previous_frame = Some(first);
+        let (mut copy, mut risk) = buffers.try_recv().unwrap_or_default();
+        risk.clear();
+        if let Some(uncertainty) = &completed.uncertainty {
+            match &mut repair {
+                Some(repair) => {
+                    if fresh {
+                        repair.reset();
+                    }
+                    repair.process(&cells, uncertainty, &mut pixels);
+                }
+                None => risk_map(layout, &cells, uncertainty, &mut risk),
+            }
+        }
+        copy.clear();
+        copy.extend_from_slice(&pixels);
+        let picture = Picture {
+            pixels: copy,
+            risk,
+            fresh,
+            first_input: completed.first_input,
+            last_input: completed.last_input,
+            decoded: Instant::now(),
+            repair: repair.as_ref().map(|repair| repair.stats),
+        };
+        if pictures.send(picture).is_err() {
+            return;
+        }
+    }
+}
+
+fn present_frames(
+    config: &Config,
+    pictures: Receiver<Picture>,
+    buffers: Sender<(Vec<u8>, Vec<f32>)>,
+    mut output: Option<impl Write>,
+    mut preview: Option<window::Preview>,
+    mut processor: impl ImageProcessor,
+    status: &Status,
+) -> io::Result<()> {
+    let layout = config.format.layout();
     let mut latencies = Latencies::new();
+    let mut repair = None;
     let mut report_at = Instant::now() + Duration::from_secs(1);
-    let report = |latencies: &mut Latencies, repair: &Option<Repair>| {
+    let report = |latencies: &mut Latencies, repair: Option<RepairStats>| {
         let (locked, evm, drops) = *status.lock().unwrap();
         latencies.report(locked, evm, drops);
-        if let Some(repair) = repair {
-            let stats = repair.stats;
+        if let Some(stats) = repair {
             eprintln!(
                 "repair trusted={} partial={} erased={} capped={} motion={:.1},{:.1} zoom={:.4}",
                 stats.trusted,
@@ -378,78 +429,59 @@ fn write_frames(
             );
         }
     };
-    for update in updates {
-        if update.frame != frame_id {
-            frame_id = update.frame;
-            cells.clear();
-        }
-        cells.truncate(update.offset);
-        cells.extend_from_slice(&update.cells);
-        let _ = spares.send(update.cells);
-        if repair.is_none() {
-            picture_decoder.decode_rows(&cells, &mut pixels, update.rows);
-        }
-        if let Some(completed) = update.completed {
-            let first = completed.first_sample;
-            let fresh =
-                previous_frame.is_none_or(|previous: u64| first.saturating_sub(previous) > gap);
-            previous_frame = Some(first);
-            risk.clear();
-            if let Some(uncertainty) = &completed.uncertainty {
-                match &mut repair {
-                    Some(repair) => {
-                        if fresh {
-                            repair.reset();
-                        }
-                        repair.process(&cells, uncertainty, &mut pixels);
+    loop {
+        match pictures.recv_timeout(Duration::from_secs(1)) {
+            Ok(mut picture) => {
+                repair = picture.repair.or(repair);
+                if let Some(preview) = &mut preview {
+                    preview.draw(0, &picture.pixels);
+                }
+                let mut frame = Frame {
+                    pixels: &mut picture.pixels,
+                    layout,
+                    risk: &picture.risk,
+                    fresh: picture.fresh,
+                    first_input: picture.first_input,
+                    last_input: picture.last_input,
+                };
+                processor.process(&mut frame);
+                let processed = Instant::now();
+                if let Some(output) = &mut output {
+                    output.write_all(&frame.pixels[..frame.layout.frame_bytes()])?;
+                }
+                let mut open = true;
+                if let Some(preview) = &mut preview {
+                    if config.network.is_some() {
+                        preview.draw(1, frame.pixels);
                     }
-                    None => risk_map(layout, &cells, uncertainty, &mut risk),
+                    open = preview.show();
                 }
-            }
-            let decoded = Instant::now();
-            if let Some(preview) = &mut preview {
-                preview.draw(0, &pixels);
-            }
-            let mut frame = Frame {
-                pixels: &mut pixels,
-                layout,
-                risk: &risk,
-                fresh,
-                first_input: completed.first_input,
-                last_input: completed.last_input,
-            };
-            processor.process(&mut frame);
-            let processed = Instant::now();
-            if let Some(output) = &mut output {
-                output.write_all(&frame.pixels[..frame.layout.frame_bytes()])?;
-            }
-            if let Some(preview) = &mut preview {
-                if config.network.is_some() {
-                    preview.draw(1, frame.pixels);
-                }
-                if !preview.show() {
+                let done = Instant::now();
+                latencies.record([
+                    done - frame.first_input,
+                    picture.decoded - frame.last_input,
+                    processed - picture.decoded,
+                    done - processed,
+                    done - frame.last_input,
+                ]);
+                let _ = buffers.send((picture.pixels, picture.risk));
+                if !open {
                     break;
                 }
             }
-            let done = Instant::now();
-            latencies.record([
-                done - frame.first_input,
-                decoded - frame.last_input,
-                processed - decoded,
-                done - processed,
-                done - frame.last_input,
-            ]);
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
         }
         let now = Instant::now();
         if now >= report_at {
-            report(&mut latencies, &repair);
+            report(&mut latencies, repair);
             report_at = now + Duration::from_secs(1);
         }
     }
     if let Some(output) = &mut output {
         output.flush()?;
     }
-    report(&mut latencies, &repair);
+    report(&mut latencies, repair);
     if latencies.frames == 0 {
         return Err(io::Error::other("no HDZero frames decoded"));
     }
@@ -505,8 +537,18 @@ fn run(command: Command) -> io::Result<()> {
             let output = (!config.window).then_some(output);
             match &config.source {
                 Some(path) => {
-                    let antenna_b = config.antenna_b.as_ref().map(File::open).transpose()?;
-                    receive(&config, File::open(path)?, antenna_b, output, processor)
+                    let antenna_b = config
+                        .antenna_b
+                        .as_deref()
+                        .map(recording::open)
+                        .transpose()?;
+                    receive(
+                        &config,
+                        recording::open(path)?,
+                        antenna_b,
+                        output,
+                        processor,
+                    )
                 }
                 None => receive(&config, io::stdin().lock(), None::<File>, output, processor),
             }
