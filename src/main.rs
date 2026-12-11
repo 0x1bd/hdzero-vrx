@@ -611,9 +611,12 @@ fn run(command: Command) -> io::Result<()> {
 fn live(config: &cli::Config) -> io::Result<Vec<recording::Prefetch>> {
     let live = config.live.as_ref().unwrap();
     let rate = f64::from(config.input_msps) * 1e6;
+    let gain = live
+        .gain_db
+        .map_or_else(|| "auto".to_string(), |gain| format!("{gain} dB"));
     eprintln!(
-        "live {:.1} MHz, gain {} dB, {} antenna(s)",
-        live.mhz, live.gain_db, live.antennas
+        "live {:.1} MHz, gain {gain}, {} antenna(s)",
+        live.mhz, live.antennas
     );
     soapy::open(soapy::Tuning {
         centre_hz: live.mhz * 1e6 - config.offset_hz,

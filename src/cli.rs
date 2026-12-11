@@ -8,7 +8,7 @@ use crate::synth::SynthConfig;
 pub const USAGE: &str = "Usage:
   hdzero-vrx replay FILE.cs16 [--b FILE-b.cs16] [--realtime] [--repair] [--format 720p60-standard|720p60-nano|540p90|540p60]
   hdzero-vrx stream [--repair] [--format 720p60-standard|720p60-nano|540p90|540p60]
-  hdzero-vrx live MHZ [--gain DB] [--antennas 1|2] [--repair] [--format ...]
+  hdzero-vrx live MHZ [--gain auto|DB] [--antennas 1|2] [--repair] [--format ...]
   hdzero-vrx synth [--seconds S] [--snr DB] [--offset-hz HZ] [--ppm PPM] [--seed N]
                    [--fades PER_SECOND] [--fade-ms MS] [--fade-db DB]
                    [--scene card|flight] [--picture FRAMES.rgbx] [--truth SENT.rgbx]
@@ -16,7 +16,8 @@ pub const USAGE: &str = "Usage:
   hdzero-vrx dataset FRAMES.rgbx OUTPUT_DIR [--snr DB] [--fades PER_SECOND] [--seed N]
                      [--antennas N] [--echoes N] [--swing DB]
 
-Live receives from an RTL8812BU through SoapySDR (driver=wsdr) at fixed gain (default 12 dB).
+Live receives from an RTL8812BU through SoapySDR (driver=wsdr); --gain auto (default) steps the gain between 0 and 30 dB
+from the received level, a number fixes it.
 Replay, live and stream also accept --analog (FM PAL/NTSC instead of HDZero, 20 MS/s by default), --msps 20|40, --offset-hz HZ, --network MODEL.pt [--widths 24,32,64,128],
 --window and --record NAME (writes NAME.cs16.zst and, with two antennas, NAME-b.cs16.zst;
 replay reads these directly).
@@ -40,7 +41,7 @@ pub enum Command {
 
 pub struct Live {
     pub mhz: f64,
-    pub gain_db: f64,
+    pub gain_db: Option<f64>,
     pub antennas: usize,
 }
 
@@ -164,7 +165,7 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
         }
         live = Some(Live {
             mhz,
-            gain_db: 12.0,
+            gain_db: None,
             antennas: 2,
         });
     }
@@ -228,10 +229,16 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
                 offset_hz = Some(value.parse().map_err(|_| "invalid carrier offset")?);
             }
             Some("--gain") => {
-                let gain: f64 = value.parse().map_err(|_| "invalid gain")?;
-                if !(0.0..=49.0).contains(&gain) {
-                    return Err("gain must be between 0 and 49 dB".into());
-                }
+                let gain = match value.as_str() {
+                    "auto" => None,
+                    value => {
+                        let gain: f64 = value.parse().map_err(|_| "invalid gain")?;
+                        if !(0.0..=49.0).contains(&gain) {
+                            return Err("gain must be auto or between 0 and 49 dB".into());
+                        }
+                        Some(gain)
+                    }
+                };
                 if let Some(live) = &mut live {
                     live.gain_db = gain;
                 }
