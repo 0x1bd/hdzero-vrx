@@ -8,7 +8,7 @@ fn iq_fixture(layout: Layout) -> Vec<Complex32> {
     for symbol in 0..count {
         let phase = (4 - symbol % 4) % 4;
         let within_frame = symbol % layout.symbol_count;
-        let header = (3..=16).contains(&within_frame);
+        let header = (3..=18).contains(&within_frame) || within_frame == 23;
         let mut spectrum = [Complex32::ZERO; N];
         for k in (FIRST_CARRIER..=-9).chain(4..=444) {
             let code = (i32::from(k) * 913 + symbol as i32 * 531).rem_euclid(16) as u8;
@@ -33,12 +33,17 @@ fn iq_fixture(layout: Layout) -> Vec<Complex32> {
 }
 
 fn point(bits: u8, header: bool) -> Complex32 {
-    let axis = |sign, amplitude| {
-        let scale = if header || bits & amplitude != 0 {
-            0.894
-        } else {
-            0.447
+    if header {
+        let magnitude = 0.894 * std::f32::consts::SQRT_2;
+        return match bits & 3 {
+            0 => Complex32::new(magnitude, 0.0),
+            1 => Complex32::new(0.0, magnitude),
+            2 => Complex32::new(-magnitude, 0.0),
+            _ => Complex32::new(0.0, -magnitude),
         };
+    }
+    let axis = |sign, amplitude| {
+        let scale = if bits & amplitude != 0 { 0.894 } else { 0.447 };
         if bits & sign != 0 { scale } else { -scale }
     };
     Complex32::new(axis(1, 4), axis(2, 8))

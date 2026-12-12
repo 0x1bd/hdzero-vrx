@@ -31,6 +31,8 @@ const MAX_ANTENNAS: usize = 8;
 const FRAME_SYMBOLS: usize = 426;
 const FIRST_PICTURE_SYMBOL: usize = 19;
 const ON_AXES: f32 = 0.4;
+const EARLY_PICTURE: f32 = 0.8;
+const EARLY_SYMBOLS: usize = 2;
 const PICTURE_SYMBOLS: usize = 406;
 const FLY_MAX: usize = 30;
 const STALE_RUN: u8 = 32;
@@ -752,6 +754,7 @@ impl Demodulator {
                 header_start(
                     self.layout,
                     self.last_start,
+                    self.cycle,
                     &mut self.odd_start,
                     symbol - 15,
                 )
@@ -809,7 +812,7 @@ impl Demodulator {
         frame.strip_noise += noise;
         let frame_layout = self.layout.symbol_count == FRAME_SYMBOLS;
         let carries = if frame_layout {
-            offset >= FIRST_PICTURE_SYMBOL
+            offset >= FIRST_PICTURE_SYMBOL - EARLY_SYMBOLS
         } else {
             picture
         };
@@ -845,7 +848,11 @@ impl Demodulator {
                     );
                 }
             }
-            let spare = frame_layout && !erased && power > 0.25 * self.power && ratio < ON_AXES;
+            let spare = if offset < FIRST_PICTURE_SYMBOL {
+                erased || ratio < EARLY_PICTURE
+            } else {
+                frame_layout && !erased && power > 0.25 * self.power && ratio < ON_AXES
+            };
             self.symbols.push(SymbolCells {
                 ratio,
                 start: first,
@@ -1003,12 +1010,21 @@ fn soft_cells(
 fn header_start(
     layout: Layout,
     last: Option<u64>,
+    cycle_phase: Option<u8>,
     odd_start: &mut Option<u64>,
     start: u64,
 ) -> Option<u64> {
     let Some(last) = last else {
         return Some(start);
     };
+    if layout.symbol_count == FRAME_SYMBOLS
+        && let Some(phase) = cycle_phase
+    {
+        let due = last + frame_length(phase);
+        if (due..=due + 3).contains(&start) {
+            return Some(due);
+        }
+    }
     let frames = layout.symbol_count as u64;
     let cycle = LONG_EVERY * frames + 1;
     let whole = |gap: u64| {
