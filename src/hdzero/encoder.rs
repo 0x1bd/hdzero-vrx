@@ -1,6 +1,10 @@
 use std::f32::consts::PI;
 
 use super::Layout;
+use super::fields::{
+    CHROMA_FIRST_STEP, CHROMA_LOW_STEP, CHROMA_MEAN_STEP, CHROMA_TOP_STEP, LUMA_FIRST_STEP,
+    LUMA_LOW_STEP, LUMA_MEAN_STEP, LUMA_TOP_STEP, luma_high_step, luma_middle_step,
+};
 use super::tables::{CFIELD, LUMA_TAB, ZIGZAG};
 
 const LUMA_SCALE: f32 = 24576.0 / 128.0;
@@ -186,14 +190,6 @@ fn quantize(value: f32, step: f32, width: usize) -> (u32, f32) {
     (magnitude, (value - restored).powi(2))
 }
 
-fn quantize_odd(value: f32, step: f32, width: usize) -> (u32, f32) {
-    let limit = (1u32 << width) - 1;
-    let magnitude = (((value.abs() / step - 1.0) / 2.0).round().max(0.0) as u32).min(limit);
-    let sign = if value < 0.0 { -1.0 } else { 1.0 };
-    let restored = (2 * magnitude + 1) as f32 * step * sign;
-    (magnitude, (value - restored).powi(2))
-}
-
 fn code_choices(
     coef: &[f32],
     codes: std::ops::Range<usize>,
@@ -201,21 +197,18 @@ fn code_choices(
     ac_step: f32,
 ) -> Vec<Choice> {
     codes
-        .filter_map(|code| {
+        .map(|code| {
             let (dc, ac) = LUMA_TAB[code];
-            if dc < 0 {
-                return None;
-            }
             let (dc, ac) = (dc as usize, ac as usize);
             let mut distortion = quantize(coef[0], dc_step, dc).1;
             for &value in &coef[1..4] {
-                distortion += quantize_odd(value, ac_step, ac).1;
+                distortion += quantize(value, ac_step, ac).1;
             }
-            Some(Choice {
+            Choice {
                 bits: (dc + 3 * ac) as i32,
                 distortion,
                 value: code,
-            })
+            }
         })
         .collect()
 }
@@ -266,7 +259,7 @@ impl Writer<'_> {
         let first = start + values.len();
         for (index, &value) in values.iter().enumerate() {
             let (magnitude, _) = quantize(value, step, width);
-            self.bits[start + index] = u8::from(value < 0.0 && magnitude != 0);
+            self.bits[start + index] = u8::from(value < 0.0);
             self.put(first + index * width, width, magnitude);
         }
         first + values.len() * width
@@ -276,18 +269,17 @@ impl Writer<'_> {
 fn encode_luma(coef: &[f32; 32], bits: &mut [u8]) {
     let mut components = [
         Component {
-            choices: code_choices(coef, 0..64, 1024.0, 512.0),
+            choices: code_choices(coef, 0..64, LUMA_MEAN_STEP as f32, LUMA_FIRST_STEP as f32),
             current: 0,
         },
         Component {
-            choices: group_choices(&coef[4..8], 2048.0, 8),
+            choices: group_choices(&coef[4..8], LUMA_LOW_STEP as f32, 8),
             current: 0,
         },
         Component {
             choices: CFIELD
                 .iter()
                 .enumerate()
-                .filter(|&(_, &(a, _))| a >= 0)
                 .map(|(index, &(a, b))| {
                     let (a, b) = (a as usize, b as usize);
                     let part = |values: &[f32], width: usize| -> f32 {
@@ -297,7 +289,7 @@ fn encode_luma(coef: &[f32; 32], bits: &mut [u8]) {
                                 if width == 0 {
                                     value * value
                                 } else {
-                                    quantize(value, 4096.0, width).1
+                                    quantize(value, 2048.0, width).1
                                 }
                             })
                             .sum()
@@ -316,15 +308,15 @@ fn encode_luma(coef: &[f32; 32], bits: &mut [u8]) {
             current: 0,
         },
         Component {
-            choices: group_choices(&coef[12..16], 4096.0, 8),
+            choices: group_choices(&coef[12..16], 2048.0, 8),
             current: 0,
         },
         Component {
-            choices: group_choices(&coef[16..24], 4096.0, 8),
+            choices: group_choices(&coef[16..24], LUMA_TOP_STEP as f32, 8),
             current: 0,
         },
         Component {
-            choices: group_choices(&coef[24..32], 4096.0, 4),
+            choices: group_choices(&coef[24..32], LUMA_TOP_STEP as f32, 4),
             current: 0,
         },
     ];
@@ -341,16 +333,18 @@ fn encode_luma(coef: &[f32; 32], bits: &mut [u8]) {
     let (dc, ac) = LUMA_TAB[code];
     let (dc, ac) = (dc as usize, ac as usize);
     writer.sign(21, coef[0]);
-    writer.put(25, dc, quantize(coef[0], 1024.0, dc).0);
+    writer.put(25, dc, quantize(coef[0], LUMA_MEAN_STEP as f32, dc).0);
     for index in 0..3 {
         writer.sign(22 + index, coef[1 + index]);
         writer.put(
             25 + dc + index * ac,
             ac,
-            quantize_odd(coef[1 + index], 512.0, ac).0,
+            quantize(coef[1 + index], LUMA_FIRST_STEP as f32, ac).0,
         );
     }
-    let mut start = writer.group(25 + dc + 3 * ac, &coef[4..8], 2048.0, w1);
+    let low = LUMA_LOW_STEP as f32;
+    let mut start = writer.group(25 + dc + 3 * ac, &coef[4..8], low, w1);
+    let step = luma_middle_step(start) as f32;
     let (a, b) = CFIELD[cfield];
     let (a, b) = (a as usize, b as usize);
     if a + b > 0 {
@@ -360,21 +354,26 @@ fn encode_luma(coef: &[f32; 32], bits: &mut [u8]) {
             let (magnitude, _) = if width == 0 {
                 (0, 0.0)
             } else {
-                quantize(value, 4096.0, width)
+                quantize(value, step, width)
             };
-            writer.bits[start + index] = u8::from(value < 0.0 && magnitude != 0);
+            writer.bits[start + index] = u8::from(value < 0.0);
             writer.put(at, width, magnitude);
             at += width;
         }
         start = at;
     }
-    start = writer.group(start, &coef[12..16], 4096.0, w3);
-    start = writer.group(start, &coef[16..24], 4096.0, w4);
-    writer.group(start, &coef[24..32], 4096.0, w5);
+    start = writer.group(start, &coef[12..16], luma_middle_step(start) as f32, w3);
+    start = writer.group(start, &coef[16..24], luma_high_step(start) as f32, w4);
+    writer.group(start, &coef[24..32], LUMA_TOP_STEP as f32, w5);
 }
 
 fn encode_chroma(coef: &[f32; 16], bits: &mut [u8]) {
-    let mut code = code_choices(coef, 1..32, 256.0, 80.0);
+    let mut code = code_choices(
+        coef,
+        1..32,
+        CHROMA_MEAN_STEP as f32,
+        CHROMA_FIRST_STEP as f32,
+    );
     code.push(Choice {
         bits: -4,
         distortion: coef[..4].iter().map(|value| value * value).sum(),
@@ -386,11 +385,11 @@ fn encode_chroma(coef: &[f32; 16], bits: &mut [u8]) {
             current: 0,
         },
         Component {
-            choices: group_choices(&coef[4..8], 320.0, 8),
+            choices: group_choices(&coef[4..8], CHROMA_LOW_STEP as f32, 8),
             current: 0,
         },
         Component {
-            choices: group_choices(&coef[8..16], 320.0, 4),
+            choices: group_choices(&coef[8..16], CHROMA_TOP_STEP as f32, 4),
             current: 0,
         },
     ];
@@ -407,19 +406,19 @@ fn encode_chroma(coef: &[f32; 16], bits: &mut [u8]) {
         let (dc, ac) = LUMA_TAB[code];
         let (dc, ac) = (dc as usize, ac as usize);
         writer.sign(10, coef[0]);
-        writer.put(14, dc, quantize(coef[0], 256.0, dc).0);
+        writer.put(14, dc, quantize(coef[0], CHROMA_MEAN_STEP as f32, dc).0);
         for index in 0..3 {
             writer.sign(11 + index, coef[1 + index]);
             writer.put(
                 14 + dc + index * ac,
                 ac,
-                quantize_odd(coef[1 + index], 80.0, ac).0,
+                quantize(coef[1 + index], CHROMA_FIRST_STEP as f32, ac).0,
             );
         }
         14 + dc + 3 * ac
     };
-    let start = writer.group(start, &coef[4..8], 320.0, w1);
-    writer.group(start, &coef[8..16], 320.0, w2);
+    let start = writer.group(start, &coef[4..8], CHROMA_LOW_STEP as f32, w1);
+    writer.group(start, &coef[8..16], CHROMA_TOP_STEP as f32, w2);
 }
 
 fn to_cells(bits: &[u8], out: &mut [u8]) {

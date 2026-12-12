@@ -813,7 +813,7 @@ fn read_block(
         let sign = risks.get(usize::from(field.sign)).copied().unwrap_or(0.0);
         let mut expected = sign * 4.0 * value * value;
         let width = usize::from(field.width);
-        let unit = field.step as f32 * if field.odd { 2.0 } else { 1.0 };
+        let unit = field.step as f32;
         for bit in 0..width {
             let p = risks
                 .get(usize::from(field.start) + bit)

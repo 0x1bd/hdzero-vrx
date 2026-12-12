@@ -30,7 +30,8 @@ const HOLD: usize = 512;
 const MAX_ANTENNAS: usize = 8;
 const FRAME_SYMBOLS: usize = 426;
 const FIRST_PICTURE_SYMBOL: usize = 19;
-const ODD_SYMBOL: usize = 23;
+const ON_AXES: f32 = 0.4;
+const PICTURE_SYMBOLS: usize = 406;
 const FLY_MAX: usize = 30;
 const STALE_RUN: u8 = 32;
 const GRID: usize = 112;
@@ -176,6 +177,9 @@ pub struct Demodulator {
     layout: Layout,
     cells: Vec<u8>,
     uncertainty: Vec<CellQuality>,
+    all_cells: Vec<u8>,
+    all_uncertainty: Vec<CellQuality>,
+    symbols: Vec<SymbolCells>,
     measure_uncertainty: bool,
     frame: Option<PictureAssembly>,
     special_run: u8,
@@ -288,6 +292,9 @@ impl Demodulator {
             cursor: 0,
             timing: None,
             layout,
+            all_cells: Vec::with_capacity(layout.symbol_count * DATA_CARRIERS[0].len()),
+            all_uncertainty: Vec::new(),
+            symbols: Vec::with_capacity(layout.symbol_count),
             cells: Vec::with_capacity(layout.symbol_count * DATA_CARRIERS[0].len()),
             uncertainty: Vec::with_capacity(if measure_uncertainty {
                 layout.symbol_count * DATA_CARRIERS[0].len()
@@ -685,6 +692,7 @@ impl Demodulator {
         let noise_variance = &mut self.noise_variance[..carriers.len()];
         let threshold = 0.67 * self.power.sqrt();
         let mut power = 0.0;
+        let mut axial = 0.0;
         let mut inner = 0;
         for (((point, variance), (&sum_re, &sum_im)), &weight) in equalized
             .iter_mut()
@@ -696,8 +704,10 @@ impl Demodulator {
             *point = Complex32::new(sum_re * inverse, sum_im * inverse);
             *variance = inverse;
             power += point.norm_sqr();
+            axial += (2.0 * point.re * point.im).abs();
             inner += usize::from((point.re.abs() < threshold) & (point.im.abs() < threshold));
         }
+        let ratio = axial / power.max(1e-12);
         power /= carriers.len() as f32;
         if self.power == 0.0 {
             self.power = power.max(1e-12);
@@ -781,6 +791,9 @@ impl Demodulator {
             });
             self.cells.clear();
             self.uncertainty.clear();
+            self.all_cells.clear();
+            self.all_uncertainty.clear();
+            self.symbols.clear();
         }
         let Some(frame) = &mut self.frame else {
             return true;
@@ -794,17 +807,18 @@ impl Demodulator {
         frame.noise += noise;
         frame.strip_symbols += 1;
         frame.strip_noise += noise;
-        let carries = if self.layout.symbol_count == FRAME_SYMBOLS {
-            offset >= FIRST_PICTURE_SYMBOL && offset != ODD_SYMBOL
+        let frame_layout = self.layout.symbol_count == FRAME_SYMBOLS;
+        let carries = if frame_layout {
+            offset >= FIRST_PICTURE_SYMBOL
         } else {
             picture
         };
         if carries {
             let masks = DATA_MASKS[phase];
-            let first = self.cells.len();
-            self.cells.resize(first + masks.len(), 0);
+            let first = self.all_cells.len();
+            self.all_cells.resize(first + masks.len(), 0);
             let mut errors = [0.0f32; 8];
-            for (index, ((cell, &point), &mask)) in self.cells[first..]
+            for (index, ((cell, &point), &mask)) in self.all_cells[first..]
                 .iter_mut()
                 .zip(equalized.iter())
                 .zip(masks)
@@ -816,18 +830,34 @@ impl Demodulator {
             }
             let error: f32 = errors.iter().sum();
             self.evm = 0.98 * self.evm + 0.02 * error / masks.len() as f32;
+            let erased = score < 0.42;
             if self.measure_uncertainty {
-                if score < 0.42 {
-                    let erased = self.cells.len();
-                    self.uncertainty.resize(erased, CellQuality::ERASED);
+                if erased {
+                    self.all_uncertainty
+                        .resize(first + masks.len(), CellQuality::ERASED);
                 } else {
                     soft_cells(
                         equalized,
                         noise_variance,
                         scale,
                         &self.carrier_bands[phase],
-                        &mut self.uncertainty,
+                        &mut self.all_uncertainty,
                     );
+                }
+            }
+            let spare = frame_layout && !erased && power > 0.25 * self.power && ratio < ON_AXES;
+            self.symbols.push(SymbolCells {
+                ratio,
+                start: first,
+                len: masks.len(),
+                erased,
+                kept: !spare,
+            });
+            if !spare {
+                self.cells.extend_from_slice(&self.all_cells[first..]);
+                if self.measure_uncertainty {
+                    self.uncertainty
+                        .extend_from_slice(&self.all_uncertainty[first..]);
                 }
             }
         }
@@ -857,7 +887,29 @@ impl Demodulator {
             return true;
         }
 
-        let rows = frame.rows..row_count;
+        let mut first_row = frame.rows;
+        if self.layout.symbol_count == FRAME_SYMBOLS
+            && let Some(changed) = settle(&mut self.symbols)
+        {
+            self.cells.clear();
+            self.uncertainty.clear();
+            let cells_per_row = self.layout.cells_per_row();
+            for symbol in &self.symbols {
+                if symbol.start == changed {
+                    first_row = first_row.min(self.cells.len() / cells_per_row);
+                }
+                if !symbol.kept {
+                    continue;
+                }
+                let range = symbol.start..symbol.start + symbol.len;
+                self.cells.extend_from_slice(&self.all_cells[range.clone()]);
+                if self.measure_uncertainty {
+                    self.uncertainty
+                        .extend_from_slice(&self.all_uncertainty[range]);
+                }
+            }
+        }
+        let rows = first_row..row_count;
         let id = frame.symbol;
         let completed = Some((frame.first_sample, end));
         let noise = !self.measure_uncertainty && 2 * frame.noise > frame.symbols;
@@ -878,6 +930,36 @@ impl Demodulator {
             },
         )
     }
+}
+
+struct SymbolCells {
+    ratio: f32,
+    start: usize,
+    len: usize,
+    erased: bool,
+    kept: bool,
+}
+
+fn settle(symbols: &mut [SymbolCells]) -> Option<usize> {
+    let mut excess = symbols
+        .iter()
+        .filter(|symbol| symbol.kept)
+        .count()
+        .saturating_sub(PICTURE_SYMBOLS);
+    let mut changed = None;
+    while excess > 0 {
+        let Some(spare) = symbols
+            .iter_mut()
+            .filter(|symbol| symbol.kept)
+            .min_by(|a, b| a.erased.cmp(&b.erased).then(a.ratio.total_cmp(&b.ratio)))
+        else {
+            break;
+        };
+        spare.kept = false;
+        changed = Some(changed.map_or(spare.start, |start: usize| start.min(spare.start)));
+        excess -= 1;
+    }
+    changed
 }
 
 fn soft_cells(

@@ -345,11 +345,11 @@ impl<S: FnMut(u64, &mut Picture) -> io::Result<()>> Transmitter<S> {
                 )
             } else {
                 let random = (self.rng.next() & 15) as u8;
-                qam(if !cells && k.abs() >= 12 {
-                    random | 12
+                if !cells && k.abs() >= 12 {
+                    axis(random)
                 } else {
-                    random
-                })
+                    qam(random)
+                }
             };
             spectrum[bin(k)] = value;
             used += 1;
@@ -449,6 +449,16 @@ fn qam(bits: u8) -> Complex32 {
         if bits & 1 != 0 { re } else { -re },
         if bits & 2 != 0 { im } else { -im },
     )
+}
+
+fn axis(bits: u8) -> Complex32 {
+    let magnitude = 0.894 * std::f32::consts::SQRT_2;
+    match bits & 3 {
+        0 => Complex32::new(magnitude, 0.0),
+        1 => Complex32::new(0.0, magnitude),
+        2 => Complex32::new(-magnitude, 0.0),
+        _ => Complex32::new(0.0, -magnitude),
+    }
 }
 
 fn bin(k: i16) -> usize {

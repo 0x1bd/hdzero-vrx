@@ -321,10 +321,10 @@ fn demodulate(
             if sent.0 != update.frame {
                 sent = (update.frame, 0);
             }
+            let offset = sent.1.min(update.rows.start * layout.cells_per_row());
             let mut delta = recycled(&cell_spares, cells.len());
             delta.clear();
-            delta.extend_from_slice(&cells[sent.1..]);
-            let offset = sent.1;
+            delta.extend_from_slice(&cells[offset..]);
             sent.1 = cells.len();
             let completed = update.completed.map(|(first, last)| Completed {
                 first_sample: first,

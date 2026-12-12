@@ -1,12 +1,12 @@
 use std::f32::consts::PI;
 use std::ops::Range;
 
-use super::tables::{CFIELD, LUMA_TAB, ZIGZAG};
+use super::fields::{chroma_fields, luma_fields};
+use super::tables::ZIGZAG;
 use super::{Layout, color};
 
 pub(super) struct Bits {
     word: u128,
-    pub(super) len: usize,
 }
 
 impl Bits {
@@ -28,12 +28,7 @@ impl Bits {
             magnitudes = (magnitudes << tail) | (magnitude & mask);
         }
         let word = (((signs as u128) << (2 * n)) | magnitudes as u128) << (128 - 4 * n);
-        let len = match n {
-            8 => 36,
-            20 => 88,
-            _ => 4 * n,
-        };
-        Self { word, len }
+        Self { word }
     }
 
     pub(super) fn number(&self, start: usize, width: usize) -> i32 {
@@ -41,24 +36,6 @@ impl Bits {
             return 0;
         }
         ((self.word << start) >> (128 - width)) as i32
-    }
-
-    pub(super) fn signed(&self, sign: usize, magnitude: i32) -> i32 {
-        (1 - 2 * self.number(sign, 1)) * magnitude
-    }
-
-    fn group(&self, start: usize, width: usize, step: i32, out: &mut [i32]) -> usize {
-        if width == 0 {
-            return start;
-        }
-        let first = start + out.len();
-        for (index, value) in out.iter_mut().enumerate() {
-            let at = first + index * width;
-            if at + width <= self.len {
-                *value = self.signed(start + index, self.number(at, width)) * step;
-            }
-        }
-        first + out.len() * width
     }
 }
 
@@ -77,61 +54,12 @@ fn unpack_eight(cells: [u8; 8]) -> (u64, u64) {
 }
 
 pub(super) fn luma(bits: Bits) -> [i32; 32] {
-    let mut out = [0; 32];
-    let (dc, ac) = LUMA_TAB[bits.number(0, 6) as usize];
-    let mut start = 99;
-    if dc >= 0 {
-        let (dc, ac) = (dc as usize, ac as usize);
-        out[0] = bits.signed(21, bits.number(25, dc)) * 1024;
-        for (index, value) in out[1..4].iter_mut().enumerate() {
-            let at = 25 + dc + index * ac;
-            *value = bits.signed(22 + index, 2 * bits.number(at, ac) + 1) * 512;
-        }
-        start = 25 + dc + 3 * ac;
-    }
-    start = bits.group(start, bits.number(6, 3) as usize, 2048, &mut out[4..8]);
-    let (a, b) = CFIELD[bits.number(9, 4) as usize];
-    let mut next = 99;
-    if a >= 0 && start < bits.len {
-        let mut at = start + 4;
-        let widths = [a as usize, a as usize, b as usize, b as usize];
-        if a + b > 0 {
-            for (index, width) in widths.into_iter().enumerate() {
-                if at + width <= bits.len {
-                    out[8 + index] = bits.signed(start + index, bits.number(at, width)) * 4096;
-                }
-                at += width;
-            }
-            next = at;
-        } else {
-            next = start;
-        }
-    }
-    next = bits.group(next, bits.number(13, 3) as usize, 4096, &mut out[12..16]);
-    next = bits.group(next, bits.number(16, 3) as usize, 4096, &mut out[16..24]);
-    bits.group(next, bits.number(19, 2) as usize, 4096, &mut out[24..32]);
-    out
+    luma_fields(&bits).decode(&bits)
 }
 
 pub(super) fn chroma(bits: Bits) -> [i32; 16] {
-    let mut out = [0; 16];
-    let code = bits.number(0, 5) as usize;
-    let mut start = 10;
-    if code != 0 {
-        let (dc, ac) = LUMA_TAB[code];
-        let (dc, ac) = (dc as usize, ac as usize);
-        out[0] = bits.signed(10, bits.number(14, dc)) * 256;
-        for (index, value) in out[1..4].iter_mut().enumerate() {
-            let at = 14 + dc + index * ac;
-            if at + ac <= bits.len {
-                *value = bits.signed(11 + index, 2 * bits.number(at, ac) + 1) * 80;
-            }
-        }
-        start = 14 + dc + 3 * ac;
-    }
-    start = bits.group(start, bits.number(5, 3) as usize, 320, &mut out[4..8]);
-    bits.group(start, bits.number(8, 2) as usize, 320, &mut out[8..16]);
-    out
+    let values = chroma_fields(&bits).decode(&bits);
+    std::array::from_fn(|index| values[index])
 }
 
 pub struct PictureDecoder {
