@@ -5,35 +5,52 @@ import queue
 import threading
 import time
 
+import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
 
-from restore import batch, build, cost, risk_features, run_sequence, sequences, starts, to_tensor
+from restore import batch, build, cost, risk_features, run_sequence, sequences, starts, step, to_tensor, warp
 
 
-def evaluate(model, pool, device, frames=None):
+def truth_flow(truth, last_truth):
+    def gray(picture):
+        return cv2.resize((picture[0].float().mean(0) * 255).byte().cpu().numpy(), (480, 360), interpolation=cv2.INTER_AREA)
+
+    flow = cv2.calcOpticalFlowFarneback(gray(truth), gray(last_truth), None, 0.5, 4, 21, 3, 5, 1.1, 0)
+    flow = torch.from_numpy(flow).to(truth.device).permute(2, 0, 1)[None]
+    return F.interpolate(flow, scale_factor=2, mode="bilinear", align_corners=False) * 2
+
+
+def twitch(picture, truth, last, flow):
+    moved = (picture - warp(last[0], flow)) - (truth - warp(last[1], flow))
+    return 255.0 * moved[..., 16:-16, 16:-16].abs().mean().item()
+
+
+def evaluate(model, pool, device, frames=None, gap=1):
     model.eval()
     rows = []
     with torch.no_grad(), torch.autocast("cuda", torch.float16):
         for sequence in pool:
             count = len(sequence) if frames is None else min(frames, len(sequence))
-            previous = None
+            state = None
             last = None
-            for step in range(count):
-                received = to_tensor(sequence.received[step:step + 1], device)
-                truth = to_tensor(sequence.truth[step:step + 1], device)
-                risk = risk_features(torch.from_numpy(np.ascontiguousarray(sequence.risk[step:step + 1])).to(device))
-                if previous is None or sequence.index[step] != sequence.index[step - 1] + 1:
-                    previous = received
+            for index in range(count):
+                received = to_tensor(sequence.received[index:index + 1], device)
+                truth = to_tensor(sequence.truth[index:index + 1], device)
+                risk = risk_features(torch.from_numpy(np.ascontiguousarray(sequence.risk[index:index + 1])).to(device))
+                if index and sequence.index[index] - sequence.index[index - 1] > gap:
+                    state = None
+                if index and sequence.index[index] != sequence.index[index - 1] + 1:
                     last = None
-                output = model(received, risk, previous).float().clamp(0, 1)
-                previous = output
+                output, state, _ = step(model, received, risk, state)
+                output = output.float().clamp(0, 1)
+                flow = truth_flow(truth, last[2]) if last else None
                 rows.append(
                     (
                         sequence.snr,
-                        metrics(received, truth, last and (last[0], last[2])),
-                        metrics(output, truth, last and (last[1], last[2])),
+                        metrics(received, truth, last and (last[0], last[2], flow)),
+                        metrics(output, truth, last and (last[1], last[2], flow)),
                     )
                 )
                 last = (received, output, truth)
@@ -45,22 +62,23 @@ def metrics(picture, truth, last=None):
     error = (picture - truth).float()
     mse = error.pow(2).mean().item()
     blocks = F.avg_pool2d(error.abs().mean(1, keepdim=True), 8) * 255.0
-    flicker = math.nan
+    flicker = shaking = math.nan
     if last is not None:
         flicker = 255.0 * ((picture - last[0]) - (truth - last[1])).abs().mean().item()
-    return 10 * math.log10(1.0 / max(mse, 1e-10)), (blocks > 12).float().mean().item(), flicker
+        shaking = twitch(picture, truth, last, last[2])
+    return 10 * math.log10(1.0 / max(mse, 1e-10)), (blocks > 12).float().mean().item(), flicker, shaking
 
 
 def summarize(rows):
     lines = []
-    for low, high in [(5, 7), (7, 9), (9, 11), (11, 13), (13, 17)]:
+    for low, high in [(-2, 3), (3, 5), (5, 7), (7, 9), (9, 11), (11, 13), (13, 17)]:
         chosen = [row for row in rows if low <= row[0] < high]
         if chosen:
             before = np.nanmean([row[1] for row in chosen], 0)
             after = np.nanmean([row[2] for row in chosen], 0)
             lines.append(
                 f"snr {low}-{high}: psnr {before[0]:.2f} -> {after[0]:.2f} broken {100 * before[1]:.1f}% -> {100 * after[1]:.1f}%"
-                f" flicker {before[2]:.2f} -> {after[2]:.2f}"
+                f" flicker {before[2]:.2f} -> {after[2]:.2f} twitch {before[3]:.2f} -> {after[3]:.2f}"
             )
     return "\n".join(lines)
 
@@ -85,11 +103,16 @@ def main():
     parser.add_argument("--evaluate-only", action="store_true")
     parser.add_argument("--rate", type=float, default=3e-4)
     parser.add_argument("--name", default="unet48")
+    parser.add_argument("--burn", type=int, default=0)
+    parser.add_argument("--gap", type=int, default=1)
+    parser.add_argument("--twitch", type=float, default=0.0)
+    parser.add_argument("--flow", type=float, default=0.0)
     arguments = parser.parse_args()
     device = "cuda"
     torch.backends.cudnn.benchmark = True
     pool = [sequence for name in arguments.sets.split(",") for sequence in sequences(os.path.join(arguments.data, name))]
-    train = [(sequence, starts(sequence, arguments.length)) for sequence in pool]
+    frames = arguments.burn + arguments.length
+    train = [(sequence, starts(sequence, frames, arguments.gap)) for sequence in pool]
     train = [(sequence, choices) for sequence, choices in train if choices]
     print(f"training sequences {len(train)} frames {sum(len(sequence) for sequence, _ in train)}", flush=True)
     tests = {name: sequences(os.path.join(arguments.data, name)) for name in arguments.tests.split(",")}
@@ -99,7 +122,7 @@ def main():
     if arguments.evaluate_only:
         for name in arguments.tests.split(","):
             print(name, flush=True)
-            print(summarize(evaluate(model, sequences(os.path.join(arguments.data, name)), device)), flush=True)
+            print(summarize(evaluate(model, sequences(os.path.join(arguments.data, name)), device, gap=arguments.gap)), flush=True)
         return
     teacher = None
     if arguments.teacher:
@@ -117,7 +140,7 @@ def main():
 
     def produce():
         while True:
-            batches.put(batch(train, arguments.batch, arguments.length, arguments.crop, device))
+            batches.put(batch(train, arguments.batch, frames, arguments.crop, device))
 
     for _ in range(arguments.loaders):
         threading.Thread(target=produce, daemon=True).start()
@@ -126,11 +149,26 @@ def main():
     for step in range(1, arguments.steps + 1):
         received, truth, risk = batches.get()
         with torch.autocast("cuda", torch.float16):
-            output = run_sequence(model, received, risk)
+            output, flows = run_sequence(model, received, risk, arguments.burn)
             if teacher is not None:
                 with torch.no_grad():
-                    guide = run_sequence(teacher, received, risk).float().clamp(0, 1)
+                    guide = run_sequence(teacher, received, risk, arguments.burn)[0].float().clamp(0, 1)
+        earlier = truth[:, max(arguments.burn - 1, 0):-1]
+        truth = truth[:, arguments.burn:]
         loss = (output.float() - truth).abs().mean()
+        if arguments.flow and flows[0] is not None:
+            offset = 0 if arguments.burn else 1
+            loss = loss + arguments.flow * sum(
+                (warp(earlier[:, index - offset], flows[index]) - truth[:, index]).abs().mean()
+                for index in range(offset, truth.shape[1])
+            ) / (truth.shape[1] - offset)
+        if arguments.twitch and flows[0] is not None:
+            o = output.float()
+            loss = loss + arguments.twitch * sum(
+                ((o[:, index] - warp(o[:, index - 1], flows[index].detach()))
+                 - (truth[:, index] - warp(truth[:, index - 1], flows[index].detach()))).abs().mean()
+                for index in range(1, truth.shape[1])
+            ) / (truth.shape[1] - 1)
         if teacher is not None:
             loss = loss + arguments.teacher_weight * (output.float() - guide).abs().mean()
         if arguments.temporal:
@@ -158,11 +196,11 @@ def main():
             torch.save(model.state_dict(), os.path.join(folder, f"{arguments.name}.pt"))
             for name, test in tests.items():
                 print(name, flush=True)
-                print(summarize(evaluate(model, test[::4], device, frames=12)), flush=True)
+                print(summarize(evaluate(model, test[::2], device, frames=48, gap=arguments.gap)), flush=True)
     print("final", flush=True)
     for name, test in tests.items():
         print(name, flush=True)
-        print(summarize(evaluate(model, test, device)), flush=True)
+        print(summarize(evaluate(model, test, device, gap=arguments.gap)), flush=True)
 
 
 if __name__ == "__main__":

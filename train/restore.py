@@ -34,8 +34,8 @@ def sequences(root):
     return found
 
 
-def starts(sequence, length):
-    steps = np.diff(sequence.index.astype(np.int64)) == 1
+def starts(sequence, length, gap=1):
+    steps = np.diff(sequence.index.astype(np.int64)) <= gap
     return [start for start in range(len(sequence) - length + 1) if steps[start:start + length - 1].all()]
 
 
@@ -114,14 +114,19 @@ class Restorer(nn.Module):
         return received + self.out(x)
 
 
-def run_sequence(model, received, risk):
-    outputs = []
-    previous = received[:, 0]
-    for step in range(received.shape[1]):
-        output = model(received[:, step], risk[:, step], previous)
+def run_sequence(model, received, risk, burn=0):
+    outputs, flows = [], []
+    state = None
+    with torch.no_grad():
+        for index in range(burn):
+            _, state, _ = step(model, received[:, index], risk[:, index], state)
+    if state is not None:
+        state = tuple(part.detach() for part in state) if isinstance(state, tuple) else state.detach()
+    for index in range(burn, received.shape[1]):
+        output, state, flow = step(model, received[:, index], risk[:, index], state)
         outputs.append(output)
-        previous = output.clamp(0, 1)
-    return torch.stack(outputs, 1)
+        flows.append(flow)
+    return torch.stack(outputs, 1), flows
 
 
 class Compact(nn.Module):
@@ -168,10 +173,9 @@ def warp(picture, flow):
     return F.grid_sample(picture, grid.to(picture.dtype), padding_mode="border", align_corners=False)
 
 
-class Aligned(nn.Module):
-    def __init__(self, restorer, widths=(32, 48, 64)):
+class Motion(nn.Module):
+    def __init__(self, widths=(32, 48, 64)):
         super().__init__()
-        self.restorer = restorer
         inputs = 6 * 4 + 4
         self.encoders = nn.ModuleList()
         for w in widths:
@@ -186,9 +190,8 @@ class Aligned(nn.Module):
         self.out = nn.Conv2d(inputs, 2, 3, padding=1)
         nn.init.zeros_(self.out.weight)
         nn.init.zeros_(self.out.bias)
-        self.flow = None
 
-    def motion(self, received, risk, previous):
+    def forward(self, received, risk, previous):
         x = torch.cat(
             [
                 F.pixel_unshuffle(F.avg_pool2d(received, 4), 2),
@@ -207,17 +210,65 @@ class Aligned(nn.Module):
             x = decoder(torch.cat([up(x)[..., : skip.shape[2], : skip.shape[3]], skip], 1))
         return F.interpolate(self.out(x) * 8, scale_factor=8, mode="bilinear", align_corners=False)
 
-    def forward(self, received, risk, previous):
-        self.flow = self.motion(received, risk, previous).float()
-        return self.restorer(received, risk, warp(previous.float(), self.flow).to(previous.dtype))
+
+class Memory(nn.Module):
+    def __init__(self, widths, hidden=32):
+        super().__init__()
+        self.hidden = hidden
+        self.motion = Motion()
+        inputs = 3 * 4 * 2 + 4 + hidden
+        self.encoders = nn.ModuleList()
+        for w in widths[:-1]:
+            self.encoders.append(block(inputs, w))
+            inputs = w
+        self.middle = block(inputs, widths[-1])
+        self.ups = nn.ModuleList()
+        self.decoders = nn.ModuleList()
+        inputs = widths[-1]
+        for w in reversed(widths[:-1]):
+            self.ups.append(nn.ConvTranspose2d(inputs, w, 2, stride=2))
+            self.decoders.append(block(2 * w, w))
+            inputs = w
+        self.out = nn.Conv2d(inputs, 3 * 4 + hidden, 3, padding=1)
+
+    def step(self, received, risk, state):
+        n, _, h, w = received.shape
+        if state is None:
+            previous = received
+            memory = received.new_zeros(n, self.hidden, h // 2, w // 2)
+        else:
+            previous, memory = state
+        flow = self.motion(received, risk, previous).float()
+        previous = warp(previous.float(), flow).to(received.dtype)
+        memory = warp(memory.float(), F.avg_pool2d(flow, 2) / 2).to(received.dtype)
+        x = torch.cat([F.pixel_unshuffle(received, 2), F.pixel_unshuffle(previous, 2), F.avg_pool2d(risk, 2), memory], 1)
+        skips = []
+        for encoder in self.encoders:
+            x = encoder(x)
+            skips.append(x)
+            x = F.max_pool2d(x, 2)
+        x = self.middle(x)
+        for up, decoder, skip in zip(self.ups, self.decoders, reversed(skips)):
+            x = decoder(torch.cat([up(x), skip], 1))
+        x = self.out(x)
+        output = received + F.pixel_shuffle(x[:, :12], 2)
+        return output, (output.clamp(0, 1), torch.tanh(x[:, 12:])), flow
+
+
+def step(model, received, risk, state):
+    if isinstance(model, Memory):
+        return model.step(received, risk, state)
+    output = model(received, risk, received if state is None else state)
+    return output, output.clamp(0, 1), None
 
 
 def build(arch):
     kind, *rest = arch.split(":")
     if kind == "unet":
         return Restorer(int(rest[0]))
-    compact = Compact(int(rest[0]), [int(w) for w in rest[1].split(",")])
-    return Aligned(compact) if kind == "aligned" else compact
+    if kind == "memory":
+        return Memory([int(w) for w in rest[0].split(",")], int(rest[1]) if len(rest) > 1 else 32)
+    return Compact(int(rest[0]), [int(w) for w in rest[1].split(",")])
 
 
 def cost(model, device="cuda"):
@@ -225,5 +276,5 @@ def cost(model, device="cuda"):
     received = torch.zeros(1, 3, HEIGHT, WIDTH, device=device)
     risk = torch.zeros(1, 4, HEIGHT, WIDTH, device=device)
     with torch.no_grad(), FlopCounterMode(display=False) as counter:
-        model(received, risk, received)
+        step(model, received, risk, None)
     return counter.get_total_flops() / 2 / 1e9

@@ -14,6 +14,7 @@ pub struct DatasetConfig {
     pub antennas: usize,
     pub echoes: usize,
     pub swing_db: f64,
+    pub flutter_hz: f64,
     pub leak_mhz: Option<f64>,
     pub overload_rate: f64,
 }
@@ -52,6 +53,7 @@ pub fn run(config: &DatasetConfig) -> io::Result<()> {
         .into_iter()
         .map(|antenna| tx::Antenna {
             swing_db: config.swing_db,
+            flutter_hz: config.flutter_hz,
             fades: tx::merge_fades(antenna.fades, &surges),
             ..antenna
         })

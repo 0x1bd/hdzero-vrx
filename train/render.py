@@ -5,8 +5,8 @@ import subprocess
 import numpy as np
 import torch
 
-from restore import HEIGHT, WIDTH, Sequence, build, risk_features, to_tensor
-from train import metrics
+from restore import HEIGHT, WIDTH, Sequence, build, risk_features, step, to_tensor
+from train import metrics, truth_flow
 
 
 def main():
@@ -43,36 +43,36 @@ def main():
     last = None
     frozen = 0
     with torch.no_grad(), torch.autocast("cuda", torch.float16):
-        for step in range(len(sequence)):
-            received = to_tensor(sequence.received[step:step + 1], device)
-            truth = to_tensor(sequence.truth[step:step + 1], device)
-            risk = risk_features(torch.from_numpy(np.ascontiguousarray(sequence.risk[step:step + 1])).to(device))
-            if previous is None or sequence.index[step] != sequence.index[step - 1] + 1:
-                previous = received
+        for index in range(len(sequence)):
+            received = to_tensor(sequence.received[index:index + 1], device)
+            truth = to_tensor(sequence.truth[index:index + 1], device)
+            risk = risk_features(torch.from_numpy(np.ascontiguousarray(sequence.risk[index:index + 1])).to(device))
+            if previous is None or sequence.index[index] != sequence.index[index - 1] + 1:
                 last = None
                 if source is not None and shown is not None:
-                    for missing in range(int(sequence.index[step - 1]) + 1, int(sequence.index[step])):
+                    for missing in range(int(sequence.index[index - 1]) + 1, int(sequence.index[index])):
                         encoder.stdin.write(np.concatenate([*shown, source[missing % len(source)]], 1).tobytes())
                         frozen += 1
-            output = model(received, risk, previous).float().clamp(0, 1)
-            previous = output
+            output, previous, _ = step(model, received, risk, previous)
+            output = output.float().clamp(0, 1)
+            flow = truth_flow(truth, last[2]) if last else None
             rows.append(
                 (
-                    metrics(received, truth, last and (last[0], last[2])),
-                    metrics(output, truth, last and (last[1], last[2])),
+                    metrics(received, truth, last and (last[0], last[2], flow)),
+                    metrics(output, truth, last and (last[1], last[2], flow)),
                 )
             )
             last = (received, output, truth)
             picture = (output[0].permute(1, 2, 0) * 255.0 + 0.5).byte().cpu().numpy()
-            shown = (np.asarray(sequence.received[step]), picture)
-            frame = np.concatenate([sequence.received[step], picture, sequence.truth[step]], 1)
+            shown = (np.asarray(sequence.received[index]), picture)
+            frame = np.concatenate([sequence.received[index], picture, sequence.truth[index]], 1)
             encoder.stdin.write(frame.tobytes())
     encoder.stdin.close()
     encoder.wait()
     before, after = np.nanmean([row[0] for row in rows], 0), np.nanmean([row[1] for row in rows], 0)
     print(
         f"{arguments.label}: psnr {before[0]:.2f} -> {after[0]:.2f} broken {100 * before[1]:.1f}% -> {100 * after[1]:.1f}%"
-        f" flicker {before[2]:.2f} -> {after[2]:.2f}"
+        f" flicker {before[2]:.2f} -> {after[2]:.2f} twitch {before[3]:.2f} -> {after[3]:.2f}"
         f" frozen {frozen} of {frozen + len(rows)} frames"
     )
 

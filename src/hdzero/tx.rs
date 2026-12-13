@@ -21,6 +21,8 @@ const PHASES: usize = 512;
 const TAPS: usize = 32;
 const SCATTERED: f32 = 4.0 / 3.0;
 const LONGEST_ECHO: usize = 16;
+const FLUTTER_PATHS: usize = 16;
+const FLUTTER_K: f64 = 1.0;
 const SATURATION: f64 = 0.73 * 2048.0;
 const NOTCH_DEPTH: f64 = 0.645;
 const NOTCH_HZ: f64 = 36e3;
@@ -56,6 +58,7 @@ pub struct Echo {
 pub struct Antenna {
     pub snr_db: f64,
     pub swing_db: f64,
+    pub flutter_hz: f64,
     pub fades: Vec<Fade>,
     pub echoes: Vec<Echo>,
     pub seed: u64,
@@ -69,6 +72,7 @@ struct Channel {
     fade: usize,
     gain: f64,
     swing: [f64; 3],
+    paths: Vec<(f64, f64)>,
     turns: Vec<(f64, f64)>,
     history: [(f64, f64); LONGEST_ECHO + 1],
     notch: Option<Notch>,
@@ -110,6 +114,7 @@ pub fn random_antennas(
         .map(|antenna| Antenna {
             snr_db,
             swing_db: 0.0,
+            flutter_hz: 0.0,
             fades: random_fades(
                 seed.wrapping_add(7919 * antenna),
                 seconds,
@@ -240,6 +245,7 @@ impl<S: FnMut(u64, &mut Picture) -> io::Result<()>> Transmitter<S> {
             vec![Antenna {
                 snr_db: options.snr_db,
                 swing_db: 0.0,
+                flutter_hz: 0.0,
                 fades: options.fades.clone(),
                 echoes: Vec::new(),
                 seed: options.seed,
@@ -261,6 +267,15 @@ impl<S: FnMut(u64, &mut Picture) -> io::Result<()>> Transmitter<S> {
                 swing: {
                     let mut rng = Rng::new(antenna.seed ^ 0x5714_6e3d);
                     std::array::from_fn(|_| TAU * rng.uniform())
+                },
+                paths: {
+                    let mut rng = Rng::new(antenna.seed ^ 0xf1a7_7e55);
+                    (0..FLUTTER_PATHS)
+                        .map(|_| {
+                            let angle = TAU * rng.uniform();
+                            (antenna.flutter_hz * angle.cos(), TAU * rng.uniform())
+                        })
+                        .collect()
                 },
                 turns: vec![(0.0, 0.0); antenna.echoes.len()],
                 history: [(0.0, 0.0); LONGEST_ECHO + 1],
@@ -468,6 +483,15 @@ impl Channel {
                 .map(|(&(weight, period), phase)| weight * (TAU * t / period + phase).sin())
                 .sum::<f64>();
             self.gain *= 10f64.powf(level * self.antenna.swing_db / 20.0);
+        }
+        if self.antenna.flutter_hz != 0.0 {
+            let (re, im) = self.paths.iter().fold((0.0, 0.0), |(re, im), &(hz, phase)| {
+                let angle = TAU * hz * t + phase;
+                (re + angle.cos(), im + angle.sin())
+            });
+            let spread = (FLUTTER_PATHS as f64 * (FLUTTER_K + 1.0)).sqrt().recip();
+            let direct = (FLUTTER_K / (FLUTTER_K + 1.0)).sqrt();
+            self.gain *= (direct + re * spread).hypot(im * spread);
         }
         for (turn, echo) in self.turns.iter_mut().zip(&self.antenna.echoes) {
             let angle = echo.phase + TAU * echo.doppler_hz * t;
