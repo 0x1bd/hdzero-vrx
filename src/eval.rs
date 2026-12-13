@@ -1,7 +1,7 @@
 use std::time::{Duration, Instant};
 
 use crate::hdzero::tx::{self, Options, Picture, Transmitter};
-use crate::hdzero::{Demodulator, Format, PictureDecoder, Repair, Resampler};
+use crate::hdzero::{Demodulator, Format, PictureDecoder, Resampler};
 use crate::synth::render_flight;
 
 const BROKEN: u32 = 12 * 64 * 3;
@@ -14,13 +14,7 @@ pub struct Report {
     pub dropped: u64,
     pub blocks: usize,
     pub broken: usize,
-    pub repaired_broken: usize,
     pub smudged: usize,
-    pub repaired_smudged: usize,
-    pub repair: Duration,
-    pub worst_repair: Duration,
-    pub repair_counts: [usize; 4],
-    pub by_kind: [(usize, usize, usize); 3],
     pub frames_with_breakup: usize,
     pub radio: Duration,
     pub bits: [[(usize, usize, f64); 6]; 4],
@@ -30,35 +24,15 @@ impl Report {
     pub fn print(&self, name: &str) {
         let percent = |a: usize, b: usize| 100.0 * a as f64 / b.max(1) as f64;
         println!(
-            "{name}: delivered {}/{} dropped {} broken {:.2}% -> {:.2}% coarse {:.2}% -> {:.2}% frames_with_breakup={} radio {:.2} ms/frame repair {:.2} ms/frame worst {:.2}",
+            "{name}: delivered {}/{} dropped {} broken {:.2}% coarse {:.2}% frames_with_breakup={} radio {:.2} ms/frame",
             self.delivered,
             self.sent,
             self.dropped,
             percent(self.broken, self.blocks),
-            percent(self.repaired_broken, self.blocks),
             percent(self.smudged, self.blocks),
-            percent(self.repaired_smudged, self.blocks),
             self.frames_with_breakup,
             self.radio.as_secs_f64() * 1e3 / self.sent.max(1) as f64,
-            self.repair.as_secs_f64() * 1e3 / self.delivered.max(1) as f64,
-            self.worst_repair.as_secs_f64() * 1e3,
         );
-        let [trusted, partial, erased, capped] = self.repair_counts;
-        let luma = (trusted + partial + erased).max(1);
-        println!(
-            "    luma blocks trusted {:.1}% partial {:.1}% erased {:.1}% capped {:.2}%",
-            percent(trusted, luma),
-            percent(partial, luma),
-            percent(erased, luma),
-            percent(capped, luma)
-        );
-        for (name, (count, was, is)) in ["trusted", "partial", "erased"].iter().zip(self.by_kind) {
-            println!(
-                "    {name}: {count} broken before {:.1}% after {:.1}%",
-                percent(was, count),
-                percent(is, count)
-            );
-        }
         if std::env::var_os("EVAL_DETAIL").is_none() {
             return;
         }
@@ -104,8 +78,6 @@ pub fn run(options: Options, frames: u64) -> Report {
         .map(|_| Resampler::new(40, 27, -1.98e6))
         .collect();
     let mut demodulator = Demodulator::with_antennas(layout, true, antennas);
-    let mut repair = Repair::new(layout);
-    let mut repaired = vec![0u8; layout.frame_bytes()];
     let mut pixels = vec![0u8; layout.frame_bytes()];
     let mut samples = vec![vec![0i16; 2 * 65_536]; antennas];
     let mut bytes = Vec::new();
@@ -148,32 +120,8 @@ pub fn run(options: Options, frames: u64) -> Report {
                     entry.2 += f64::from(p);
                 }
             }
-            let started = Instant::now();
-            repair.process(&cells, &uncertainty, &mut repaired);
-            let elapsed = started.elapsed();
-            report.repair += elapsed;
-            report.worst_repair = report.worst_repair.max(elapsed);
-            let stats = repair.stats;
-            for (total, count) in report.repair_counts.iter_mut().zip([
-                stats.trusted,
-                stats.partial,
-                stats.erased,
-                stats.capped,
-            ]) {
-                *total += count;
-            }
-            let mut after = vec![0u32; errors.len()];
-            block_errors(&truth, &repaired, layout.width, &mut after);
-            report.repaired_broken += after.iter().filter(|&&error| error > BROKEN).count();
             block_errors(&truth, &picture, layout.width, &mut errors);
-            for ((&kind, &was), &is) in repair.kinds.iter().zip(&errors).zip(&after) {
-                let entry = &mut report.by_kind[usize::from(kind)];
-                entry.0 += 1;
-                entry.1 += usize::from(was > BROKEN);
-                entry.2 += usize::from(is > BROKEN);
-            }
             report.smudged += coarse_broken(&truth, &picture, layout.width);
-            report.repaired_smudged += coarse_broken(&truth, &repaired, layout.width);
             report.delivered += 1;
             let broken = errors.iter().filter(|&&error| error > BROKEN).count();
             report.blocks += errors.len();

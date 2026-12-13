@@ -5,16 +5,16 @@ mod fir;
 mod ofdm;
 mod picture;
 mod quality;
-mod repair;
 mod resampler;
+mod risk;
 mod tables;
 pub mod tx;
 
 pub use ofdm::Demodulator;
 pub use picture::PictureDecoder;
 pub use quality::CellQuality;
-pub use repair::{Repair, RepairStats, risk_map};
 pub use resampler::Resampler;
+pub use risk::risk_map;
 
 #[derive(Clone, Copy)]
 pub enum Format {

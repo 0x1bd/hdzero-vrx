@@ -6,9 +6,9 @@ use crate::hdzero::Format;
 use crate::synth::SynthConfig;
 
 pub const USAGE: &str = "Usage:
-  hdzero-vrx replay FILE.cs16 [--b FILE-b.cs16] [--realtime] [--repair] [--format 720p60-standard|720p60-nano|540p90|540p60]
-  hdzero-vrx stream [--repair] [--format 720p60-standard|720p60-nano|540p90|540p60]
-  hdzero-vrx live MHZ [--gain auto|DB] [--antennas 1|2] [--repair] [--format ...]
+  hdzero-vrx replay FILE.cs16 [--b FILE-b.cs16] [--realtime] [--format 720p60-standard|720p60-nano|540p90|540p60]
+  hdzero-vrx stream [--format 720p60-standard|720p60-nano|540p90|540p60]
+  hdzero-vrx live MHZ [--gain auto|DB] [--antennas 1|2] [--format ...]
   hdzero-vrx synth [--seconds S] [--snr DB] [--offset-hz HZ] [--ppm PPM] [--seed N]
                    [--fades PER_SECOND] [--fade-ms MS] [--fade-db DB]
                    [--scene card|flight] [--picture FRAMES.rgbx] [--truth SENT.rgbx]
@@ -16,7 +16,7 @@ pub const USAGE: &str = "Usage:
   hdzero-vrx dataset FRAMES.rgbx OUTPUT_DIR [--snr DB] [--fades PER_SECOND] [--seed N]
                      [--antennas N] [--echoes N] [--swing DB]
 
-Live receives from an RTL8812BU through SoapySDR (driver=wsdr); --gain auto (default) steps the gain between 0 and 30 dB
+Live receives from an RTL8812BU through SoapySDR (driver=wsdr); --gain auto (default) steps the gain between 6 and 30 dB
 from the received level, a number fixes it.
 Replay, live and stream also accept --analog (FM PAL/NTSC instead of HDZero, 20 MS/s by default), --msps 20|40, --offset-hz HZ, --network MODEL.pt [--widths 24,32,64,128],
 --window and --record NAME (writes NAME.cs16.zst and, with two antennas, NAME-b.cs16.zst;
@@ -50,7 +50,6 @@ pub struct Config {
     pub live: Option<Live>,
     pub antenna_b: Option<PathBuf>,
     pub realtime: bool,
-    pub repair: bool,
     pub window: bool,
     pub record: Option<PathBuf>,
     pub network: Option<PathBuf>,
@@ -141,7 +140,6 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
 
     let mut format = Format::Standard720p60;
     let mut realtime = false;
-    let mut repair = false;
     let mut window = false;
     let mut analog = false;
     let mut input_msps = None;
@@ -174,10 +172,6 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
             Some("-h" | "--help") => return Ok(None),
             Some("--realtime") if source.is_some() => {
                 realtime = true;
-                continue;
-            }
-            Some("--repair") => {
-                repair = true;
                 continue;
             }
             Some("--window") => {
@@ -273,8 +267,8 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
     if input_msps < default_msps {
         return Err("the selected HDZero format requires 40 MS/s".into());
     }
-    if analog && (repair || network.is_some()) {
-        return Err("--repair and --network apply to HDZero only".into());
+    if analog && network.is_some() {
+        return Err("--network applies to HDZero only".into());
     }
     let offset_hz: f64 = offset_hz.unwrap_or(if analog { -2e6 } else { -1.98e6 });
     if !offset_hz.is_finite() || offset_hz.abs() >= f64::from(input_msps) * 0.5e6 {
@@ -285,7 +279,6 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
         live,
         antenna_b,
         realtime,
-        repair,
         window,
         record,
         network,

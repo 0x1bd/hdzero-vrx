@@ -26,7 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cli::{Command, Config};
-use hdzero::{CellQuality, Demodulator, PictureDecoder, Repair, RepairStats, Resampler, risk_map};
+use hdzero::{CellQuality, Demodulator, PictureDecoder, Resampler, risk_map};
 use latency::{IngressClock, Latencies};
 use rustfft::num_complex::Complex32;
 use video::{Frame, ImageProcessor, Passthrough};
@@ -293,11 +293,8 @@ fn demodulate(
     status: &Status,
 ) {
     let layout = config.format.layout();
-    let mut demodulator = Demodulator::with_antennas(
-        layout,
-        config.repair || config.network.is_some(),
-        streams.len(),
-    );
+    let mut demodulator =
+        Demodulator::with_antennas(layout, config.network.is_some(), streams.len());
     let mut ingress = IngressClock::new(config.input_msps, layout.ofdm_msps);
     let mut blocks = Vec::with_capacity(streams.len());
     let mut sent = (u64::MAX, 0);
@@ -360,7 +357,6 @@ struct Picture {
     first_input: Instant,
     last_input: Instant,
     decoded: Instant,
-    repair: Option<RepairStats>,
 }
 
 fn decode_frames(
@@ -372,7 +368,6 @@ fn decode_frames(
 ) {
     let layout = config.format.layout();
     let picture_decoder = PictureDecoder::new(layout);
-    let mut repair = config.repair.then(|| Repair::new(layout));
     let gap = 4 * u64::from(layout.ofdm_msps) * 1_000_000 / layout.fps as u64;
     let mut previous_frame = None;
     let mut pixels = vec![0; layout.frame_bytes()];
@@ -386,9 +381,7 @@ fn decode_frames(
         cells.truncate(update.offset);
         cells.extend_from_slice(&update.cells);
         let _ = spares.send(update.cells);
-        if repair.is_none() {
-            picture_decoder.decode_rows(&cells, &mut pixels, update.rows);
-        }
+        picture_decoder.decode_rows(&cells, &mut pixels, update.rows);
         let Some(completed) = update.completed else {
             continue;
         };
@@ -398,15 +391,7 @@ fn decode_frames(
         let (mut copy, mut risk) = buffers.try_recv().unwrap_or_default();
         risk.clear();
         if let Some(uncertainty) = &completed.uncertainty {
-            match &mut repair {
-                Some(repair) => {
-                    if fresh {
-                        repair.reset();
-                    }
-                    repair.process(&cells, uncertainty, &mut pixels);
-                }
-                None => risk_map(layout, &cells, uncertainty, &mut risk),
-            }
+            risk_map(layout, &cells, uncertainty, &mut risk);
         }
         copy.clear();
         copy.extend_from_slice(&pixels);
@@ -417,7 +402,6 @@ fn decode_frames(
             first_input: completed.first_input,
             last_input: completed.last_input,
             decoded: Instant::now(),
-            repair: repair.as_ref().map(|repair| repair.stats),
         };
         if pictures.send(picture).is_err() {
             return;
@@ -436,28 +420,14 @@ fn present_frames(
 ) -> io::Result<()> {
     let layout = config.format.layout();
     let mut latencies = Latencies::new();
-    let mut repair = None;
     let mut report_at = Instant::now() + Duration::from_secs(1);
-    let report = |latencies: &mut Latencies, repair: Option<RepairStats>| {
+    let report = |latencies: &mut Latencies| {
         let (locked, evm, drops) = *status.lock().unwrap();
         latencies.report(locked, evm, drops);
-        if let Some(stats) = repair {
-            eprintln!(
-                "repair trusted={} partial={} erased={} capped={} motion={:.1},{:.1} zoom={:.4}",
-                stats.trusted,
-                stats.partial,
-                stats.erased,
-                stats.capped,
-                stats.model.x,
-                stats.model.y,
-                stats.model.zoom
-            );
-        }
     };
     loop {
         match pictures.recv_timeout(Duration::from_secs(1)) {
             Ok(mut picture) => {
-                repair = picture.repair.or(repair);
                 if let Some(preview) = &mut preview {
                     preview.draw(0, &picture.pixels);
                 }
@@ -499,14 +469,14 @@ fn present_frames(
         }
         let now = Instant::now();
         if now >= report_at {
-            report(&mut latencies, repair);
+            report(&mut latencies);
             report_at = now + Duration::from_secs(1);
         }
     }
     if let Some(output) = &mut output {
         output.flush()?;
     }
-    report(&mut latencies, repair);
+    report(&mut latencies);
     if latencies.frames == 0 {
         return Err(io::Error::other("no HDZero frames decoded"));
     }
