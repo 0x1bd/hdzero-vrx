@@ -14,10 +14,11 @@ const FULL_SCALE: f32 = 32768.0;
 const ROUND: f32 = 12_582_912.0;
 const ROUND_OFFSET: u32 = 1 << 22;
 const AUTO_START_DB: f64 = 18.0;
+const AUTO_MIN_DB: f64 = 6.0;
 const AUTO_MAX_DB: f64 = 30.0;
 const STEP_DB: f64 = 6.0;
-const HIGH_DBFS: f64 = -20.0;
-const LOW_DBFS: f64 = -34.0;
+const HIGH_DBFS: f64 = -14.0;
+const LOW_DBFS: f64 = -28.0;
 const WINDOW_SECONDS: f64 = 0.05;
 const RAISE_HOLD_SECONDS: f64 = 1.0;
 const SETTLE_SECONDS: f64 = 0.1;
@@ -159,7 +160,7 @@ impl Agc {
             return None;
         }
         let wanted = if level > HIGH_DBFS {
-            (self.gain_db - STEP_DB).max(0.0)
+            (self.gain_db - STEP_DB).max(AUTO_MIN_DB)
         } else if level < LOW_DBFS && self.since_change >= self.hold {
             (self.gain_db + STEP_DB).min(AUTO_MAX_DB)
         } else {
