@@ -333,7 +333,7 @@ impl<S: FnMut(u64, &mut Picture) -> io::Result<()>> Transmitter<S> {
                 continue;
             }
             let value = if let Ok(pilot) = PILOTS.binary_search(&k) {
-                Complex32::new(f32::from(PILOT_SIGNS[pilot]), 0.0)
+                Complex32::new(f32::from(PILOT_SIGNS[pilot]) * SCATTERED, 0.0)
             } else if k.rem_euclid(8) == 4 && ((k + 444) / 8) as usize % 4 == phase {
                 Complex32::new(
                     if self.rng.next() & 1 == 0 {

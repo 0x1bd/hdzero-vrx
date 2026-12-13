@@ -302,6 +302,20 @@ fn demodulate(
     let layout = config.format.layout();
     let mut demodulator =
         Demodulator::with_antennas(layout, config.network.is_some(), streams.len());
+    if let Some(live) = &config.live {
+        let centre_mhz = live.mhz - config.offset_hz / 1e6;
+        let leak_mhz = 5000.0 + 5.0 * ((centre_mhz - 5000.0) / 5.0).round();
+        let spacing = f64::from(layout.ofdm_msps) * 1e6 / 1024.0;
+        let leak = ((leak_mhz - live.mhz) * 1e6 / spacing) as f32 - 1.0;
+        demodulator.set_leak(Some(leak));
+        if (-444.0..=444.0).contains(&leak) && !(-8.0..=3.0).contains(&leak) {
+            eprintln!(
+                "hdzero-vrx: warning: the adapter tunes to {leak_mhz:.0} MHz, inside this channel; \
+                 the carriers there lose about 10 dB and show as diagonal breakup. \
+                 Channels on a 5 MHz step avoid this (R2 5695, F2 5760, F4 5800, R7 5880)."
+            );
+        }
+    }
     let mut ingress = IngressClock::new(config.input_msps, layout.ofdm_msps);
     let mut blocks = Vec::with_capacity(streams.len());
     let mut sent = (u64::MAX, 0);
