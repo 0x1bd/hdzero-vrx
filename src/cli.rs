@@ -14,7 +14,7 @@ pub const USAGE: &str = "Usage:
                    [--scene card|flight] [--picture FRAMES.rgbx] [--truth SENT.rgbx]
   hdzero-vrx score SENT.rgbx DECODED.rgbx [WIDTHxHEIGHT] [--aligned MATCHED.rgbx]
   hdzero-vrx dataset FRAMES.rgbx OUTPUT_DIR [--snr DB] [--fades PER_SECOND] [--seed N]
-                     [--antennas N] [--echoes N] [--swing DB]
+                     [--antennas N] [--echoes N] [--swing DB] [--leak MHZ] [--overload PER_SECOND]
 
 Live receives from an RTL8812BU through SoapySDR (driver=wsdr); --gain auto (default) steps the gain between 0 and 30 dB
 from the received level, a number fixes it.
@@ -113,6 +113,8 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
                 antennas: 0,
                 echoes: 0,
                 swing_db: 0.0,
+                leak_mhz: None,
+                overload_rate: 0.0,
             };
             while let Some(name) = args.next() {
                 let value = args
@@ -129,6 +131,10 @@ pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Option<Command>
                     }
                     Some("--echoes") => config.echoes = value.parse().map_err(|_| invalid())?,
                     Some("--swing") => config.swing_db = value.parse().map_err(|_| invalid())?,
+                    Some("--leak") => config.leak_mhz = Some(value.parse().map_err(|_| invalid())?),
+                    Some("--overload") => {
+                        config.overload_rate = value.parse().map_err(|_| invalid())?;
+                    }
                     _ => return Err(format!("unknown option {}", name.to_string_lossy())),
                 }
             }

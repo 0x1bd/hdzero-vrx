@@ -21,6 +21,9 @@ const PHASES: usize = 512;
 const TAPS: usize = 32;
 const SCATTERED: f32 = 4.0 / 3.0;
 const LONGEST_ECHO: usize = 16;
+const SATURATION: f64 = 0.73 * 2048.0;
+const NOTCH_DEPTH: f64 = 0.645;
+const NOTCH_HZ: f64 = 36e3;
 
 #[derive(Clone, Copy)]
 pub struct Fade {
@@ -38,6 +41,7 @@ pub struct Options {
     pub first_frame: u64,
     pub seed: u64,
     pub antennas: Vec<Antenna>,
+    pub leak_hz: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -67,6 +71,14 @@ struct Channel {
     swing: [f64; 3],
     turns: Vec<(f64, f64)>,
     history: [(f64, f64); LONGEST_ECHO + 1],
+    notch: Option<Notch>,
+}
+
+struct Notch {
+    step: (f64, f64),
+    turn: (f64, f64),
+    mean: (f64, f64),
+    count: u32,
 }
 
 impl Default for Options {
@@ -80,6 +92,7 @@ impl Default for Options {
             first_frame: 0,
             seed: 1,
             antennas: Vec::new(),
+            leak_hz: None,
         }
     }
 }
@@ -143,6 +156,34 @@ pub fn random_fades(
         });
         at += duration_s;
     }
+}
+
+pub fn random_surges(seed: u64, seconds: f64, rate: f64) -> Vec<Fade> {
+    let mut rng = Rng::new(seed ^ 0x5096_e5ee);
+    let mut surges = Vec::new();
+    if rate <= 0.0 {
+        return surges;
+    }
+    let mut at = 0.0;
+    loop {
+        at += -(1.0 - rng.uniform()).ln() / rate;
+        if at >= seconds {
+            return surges;
+        }
+        let duration_s = 0.05 + 0.2 * rng.uniform();
+        surges.push(Fade {
+            start_s: at,
+            duration_s,
+            depth: 10f64.powf((10.0 + 7.0 * rng.uniform()) / 20.0),
+        });
+        at += duration_s;
+    }
+}
+
+pub fn merge_fades(mut fades: Vec<Fade>, extra: &[Fade]) -> Vec<Fade> {
+    fades.extend_from_slice(extra);
+    fades.sort_by(|a, b| a.start_s.total_cmp(&b.start_s));
+    fades
 }
 
 pub struct Transmitter<S> {
@@ -223,6 +264,15 @@ impl<S: FnMut(u64, &mut Picture) -> io::Result<()>> Transmitter<S> {
                 },
                 turns: vec![(0.0, 0.0); antenna.echoes.len()],
                 history: [(0.0, 0.0); LONGEST_ECHO + 1],
+                notch: options.leak_hz.map(|hz| {
+                    let w = TAU * hz / OUTPUT_HZ;
+                    Notch {
+                        step: (w.cos(), w.sin()),
+                        turn: (1.0, 0.0),
+                        mean: (0.0, 0.0),
+                        count: 0,
+                    }
+                }),
                 antenna,
             })
             .collect();
@@ -437,8 +487,38 @@ impl Channel {
             re += a * c - b * s;
             im += a * s + b * c;
         }
+        let amplitude = (re * re + im * im).sqrt() / SATURATION;
+        let squeeze = (1.0 + amplitude.powi(4)).powf(-0.25);
+        (re, im) = (re * squeeze, im * squeeze);
+        if let Some(notch) = &mut self.notch {
+            (re, im) = notch.apply(re, im);
+        }
         let (noise_re, noise_im) = self.rng.gaussian_pair();
         (re + noise_re * self.sigma, im + noise_im * self.sigma)
+    }
+}
+
+impl Notch {
+    fn apply(&mut self, re: f64, im: f64) -> (f64, f64) {
+        let rate = TAU * NOTCH_HZ / OUTPUT_HZ;
+        let (c, s) = self.turn;
+        let (base_re, base_im) = (re * c + im * s, im * c - re * s);
+        self.mean.0 += rate * (base_re - self.mean.0);
+        self.mean.1 += rate * (base_im - self.mean.1);
+        let (m_re, m_im) = self.mean;
+        let out = (
+            re - NOTCH_DEPTH * (m_re * c - m_im * s),
+            im - NOTCH_DEPTH * (m_re * s + m_im * c),
+        );
+        let (step_re, step_im) = self.step;
+        self.turn = (c * step_re - s * step_im, c * step_im + s * step_re);
+        self.count += 1;
+        if self.count == 4096 {
+            self.count = 0;
+            let length = (self.turn.0 * self.turn.0 + self.turn.1 * self.turn.1).sqrt();
+            self.turn = (self.turn.0 / length, self.turn.1 / length);
+        }
+        out
     }
 }
 

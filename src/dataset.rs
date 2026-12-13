@@ -14,6 +14,8 @@ pub struct DatasetConfig {
     pub antennas: usize,
     pub echoes: usize,
     pub swing_db: f64,
+    pub leak_mhz: Option<f64>,
+    pub overload_rate: f64,
 }
 
 pub fn run(config: &DatasetConfig) -> io::Result<()> {
@@ -30,9 +32,14 @@ pub fn run(config: &DatasetConfig) -> io::Result<()> {
         ));
     }
     let seconds = (count + 2) as f64 / 60.0;
+    let surges = tx::random_surges(config.seed, seconds, config.overload_rate);
+    let offset_hz = Options::default().offset_hz;
     let options = Options {
         snr_db: config.snr_db,
-        fades: tx::random_fades(config.seed, seconds, config.fade_rate, 3e-3, 20.0),
+        fades: tx::merge_fades(
+            tx::random_fades(config.seed, seconds, config.fade_rate, 3e-3, 20.0),
+            &surges,
+        ),
         seed: config.seed,
         antennas: tx::random_antennas(
             config.seed,
@@ -45,9 +52,11 @@ pub fn run(config: &DatasetConfig) -> io::Result<()> {
         .into_iter()
         .map(|antenna| tx::Antenna {
             swing_db: config.swing_db,
+            fades: tx::merge_fades(antenna.fades, &surges),
             ..antenna
         })
         .collect(),
+        leak_hz: config.leak_mhz.map(|mhz| offset_hz + mhz * 1e6),
         ..Options::default()
     };
     let antennas = config.antennas.max(1);
@@ -66,9 +75,15 @@ pub fn run(config: &DatasetConfig) -> io::Result<()> {
     let decoder = PictureDecoder::new(layout);
     let frame_start = |frame: u64| 1056 * (426 * frame + frame / 7);
     let mut resamplers: Vec<Resampler> = (0..antennas)
-        .map(|_| Resampler::new(40, 27, -1.98e6))
+        .map(|_| Resampler::new(40, 27, offset_hz))
         .collect();
     let mut demodulator = Demodulator::with_antennas(layout, true, antennas);
+    let spacing = f64::from(layout.ofdm_msps) * 1e6 / 1024.0;
+    demodulator.set_leak(
+        config
+            .leak_mhz
+            .map(|mhz| (mhz * 1e6 / spacing) as f32 - 1.0),
+    );
     let mut pixels = vec![0u8; size];
     let mut clean = vec![0u8; size];
     let mut blocks = Picture::new(layout);
