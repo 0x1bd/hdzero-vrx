@@ -213,7 +213,7 @@ fn read_blocks(
     mut antenna_b: Option<&mut impl Read>,
     senders: &[SyncSender<Block<u8>>],
     spares: &[Receiver<Vec<u8>>],
-    recorders: Vec<SyncSender<Vec<u8>>>,
+    mut recorders: Vec<SyncSender<Vec<u8>>>,
 ) -> io::Result<()> {
     let mut bytes = vec![0; BLOCK_BYTES];
     let mut pairs = 0u64;
@@ -254,12 +254,19 @@ fn read_blocks(
                 thread::sleep(wait);
             }
         }
-        if complete > 0 {
+        if complete > 0 && !recorders.is_empty() {
             let blocks = std::iter::once(&bytes[..complete]).chain(block_b.as_deref());
+            let mut stopped = false;
             for (recorder, data) in recorders.iter().zip(blocks) {
-                if recorder.send(data.to_vec()).is_err() {
-                    return Err(io::Error::other("recording stopped"));
-                }
+                stopped |= if config.live.is_some() {
+                    recorder.try_send(data.to_vec()).is_err()
+                } else {
+                    recorder.send(data.to_vec()).is_err()
+                };
+            }
+            if stopped {
+                eprintln!("hdzero-vrx: recording stopped, receiving goes on");
+                recorders.clear();
             }
         }
         if complete > 0 {

@@ -16,7 +16,7 @@ pub const USAGE: &str = "Usage:
   hdzero-vrx dataset FRAMES.rgbx OUTPUT_DIR [--snr DB] [--fades PER_SECOND] [--seed N]
                      [--antennas N] [--echoes N] [--swing DB]
 
-Live receives from an RTL8812BU through SoapySDR (driver=wsdr); --gain auto (default) steps the gain between 6 and 30 dB
+Live receives from an RTL8812BU through SoapySDR (driver=wsdr); --gain auto (default) steps the gain between 0 and 30 dB
 from the received level, a number fixes it.
 Replay, live and stream also accept --analog (FM PAL/NTSC instead of HDZero, 20 MS/s by default), --msps 20|40, --offset-hz HZ, --network MODEL.pt [--widths 24,32,64,128],
 --window and --record NAME (writes NAME.cs16.zst and, with two antennas, NAME-b.cs16.zst;
