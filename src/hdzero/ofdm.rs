@@ -41,6 +41,8 @@ const GRID_RATE: f32 = 0.7;
 const TREND_RATE: f32 = 0.2;
 const PRECISE_SNR: f32 = 10.0;
 const QUALITY_RATE: f32 = 0.01;
+const MOMENT_RATE: f32 = 1.0 / 64.0;
+const KURTOSIS: f32 = 1.18;
 const SCATTERED_SCALE: f32 = 0.75;
 const FIRST_TAP: i32 = -8;
 const TAPS: usize = 37;
@@ -173,6 +175,7 @@ pub struct Demodulator {
     equalized: Vec<Complex32>,
     carrier_bands: [Vec<usize>; 4],
     noise_variance: Vec<f32>,
+    moments: [Vec<[f32; 2]>; 4],
     sample_base: u64,
     cursor: usize,
     timing: Option<Timing>,
@@ -290,6 +293,7 @@ impl Demodulator {
                 bands
             }),
             noise_variance: vec![0.0; most],
+            moments: DATA_CARRIERS.map(|carriers| vec![[1.0, KURTOSIS]; carriers.len()]),
             sample_base: 0,
             cursor: 0,
             timing: None,
@@ -839,9 +843,18 @@ impl Demodulator {
                     self.all_uncertainty
                         .resize(first + masks.len(), CellQuality::ERASED);
                 } else {
+                    let moments = &mut self.moments[phase];
+                    if ratio >= ON_AXES {
+                        for (moment, &point) in moments.iter_mut().zip(equalized.iter()) {
+                            let power = (point * scale).norm_sqr();
+                            moment[0] += MOMENT_RATE * (power - moment[0]);
+                            moment[1] += MOMENT_RATE * (power * power - moment[1]);
+                        }
+                    }
                     soft_cells(
                         equalized,
                         noise_variance,
+                        moments,
                         scale,
                         &self.carrier_bands[phase],
                         &mut self.all_uncertainty,
@@ -972,6 +985,7 @@ fn settle(symbols: &mut [SymbolCells]) -> Option<usize> {
 fn soft_cells(
     points: &[Complex32],
     noise: &[f32],
+    moments: &[[f32; 2]],
     scale: f32,
     bands: &[usize],
     uncertainty: &mut Vec<CellQuality>,
@@ -981,6 +995,7 @@ fn soft_cells(
     for &width in bands {
         let band = &points[start..start + width];
         let band_noise = &noise[start..start + width];
+        let band_moments = &moments[start..start + width];
         start += width;
         let band_error: f32 = band
             .iter()
@@ -994,16 +1009,24 @@ fn soft_cells(
             })
             .sum();
         let band_variance = band_error / (2 * width.max(1)) as f32;
-        uncertainty.extend(band.iter().zip(band_noise).map(|(&point, &cell_noise)| {
-            let gain = 2.0 / (cell_noise * scale2).max(band_variance).max(1e-4);
-            let (re, im) = ((point.re * scale).abs(), (point.im * scale).abs());
-            CellQuality::from_bits([
-                posterior(gain * 0.447 * re),
-                posterior(gain * 0.447 * im),
-                posterior(gain * 0.2235 * (re - 0.67).abs()),
-                posterior(gain * 0.2235 * (im - 0.67).abs()),
-            ])
-        }));
+        uncertainty.extend(band.iter().zip(band_noise).zip(band_moments).map(
+            |((&point, &cell_noise), &[second, fourth])| {
+                let signal = ((2.0 * second * second - fourth).max(0.0) / (2.0 - KURTOSIS)).sqrt();
+                let carrier_variance = 0.5 * (second - signal).max(0.0);
+                let gain = 2.0
+                    / (cell_noise * scale2)
+                        .max(band_variance)
+                        .max(carrier_variance)
+                        .max(1e-4);
+                let (re, im) = ((point.re * scale).abs(), (point.im * scale).abs());
+                CellQuality::from_bits([
+                    posterior(gain * 0.447 * re),
+                    posterior(gain * 0.447 * im),
+                    posterior(gain * 0.2235 * (re - 0.67).abs()),
+                    posterior(gain * 0.2235 * (im - 0.67).abs()),
+                ])
+            },
+        ));
     }
 }
 
