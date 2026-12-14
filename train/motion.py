@@ -2,14 +2,17 @@ import argparse
 import math
 import os
 import random
+himport resource
 import time
+from queue import Queue
+from threading import Thread
 
 import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from restore import HEIGHT, WIDTH, Sequence, risk_features, to_tensor, warp
+from restore import HEIGHT, WIDTH, risk_features, to_tensor, warp
 
 
 def conv(inputs, outputs, stride=1):
@@ -18,12 +21,13 @@ def conv(inputs, outputs, stride=1):
 
 def correlate(a, b, radius):
     n, c, h, w = a.shape
-    padded = F.pad(b, [radius] * 4)
+    a = F.normalize(a.float(), dim=1)
+    padded = F.pad(F.normalize(b.float(), dim=1), [radius] * 4)
     out = []
     for dy in range(2 * radius + 1):
         for dx in range(2 * radius + 1):
-            out.append((a * padded[:, :, dy:dy + h, dx:dx + w]).mean(1, keepdim=True))
-    return F.leaky_relu(torch.cat(out, 1), 0.1)
+            out.append((a * padded[:, :, dy:dy + h, dx:dx + w]).sum(1, keepdim=True))
+    return torch.cat(out, 1).to(b.dtype)
 
 
 class Flow(nn.Module):
@@ -83,42 +87,79 @@ class Flow(nn.Module):
         return full, trust, flows
 
 
+FRAME = HEIGHT * WIDTH * 3
+RISK = 90 * 120 * 4 * 4
+FLOW = 360 * 480 * 2 * 2
+VALID = 360 * 480
+
+
+class Piece:
+    def __init__(self, path):
+        self.path = path
+        self.files = {}
+        self.index = np.fromfile(os.path.join(path, "index.u32"), np.uint32)
+        with open(os.path.join(path, "channel.txt")) as file:
+            self.snr = float(file.read().split()[0])
+        valid = np.load(os.path.join(path, "valid.npy"), mmap_mode="r")
+        self.frames = [k for k in range(1, len(self.index)) if self.index[k] - self.index[k - 1] <= 3 and valid[k].any()]
+        self.valid_offset = 128 if valid.dtype == np.uint8 else 0
+        del valid
+
+    def read(self, name, k, size, offset=0):
+        if name not in self.files:
+            self.files[name] = os.open(os.path.join(self.path, name), os.O_RDONLY)
+        return os.pread(self.files[name], size, offset + k * size)
+
+
 class Pieces:
     def __init__(self, roots):
         self.items = []
         for root in roots:
             for name in sorted(os.listdir(root)):
                 path = os.path.join(root, name)
-                if not os.path.exists(os.path.join(path, "flow.f16")):
-                    continue
-                sequence = Sequence(path)
-                flow = np.memmap(os.path.join(path, "flow.f16"), np.float16, "r").reshape(-1, 360, 480, 2)
-                valid = np.load(os.path.join(path, "valid.npy"), mmap_mode="r")
-                frames = [k for k in range(1, len(sequence)) if sequence.index[k] - sequence.index[k - 1] <= 3 and valid[k].any()]
-                if frames:
-                    self.items.append((sequence, flow, valid, frames))
+                if os.path.exists(os.path.join(path, "flow.f16")):
+                    piece = Piece(path)
+                    if piece.frames:
+                        self.items.append(piece)
+
+
+def read(piece, k, clean_previous):
+    def picture(name, frame):
+        return np.frombuffer(piece.read(name, frame, FRAME), np.uint8).reshape(HEIGHT, WIDTH, 3)
+
+    def risk(frame):
+        return np.frombuffer(piece.read("risk.f32", frame, RISK), np.float32).reshape(90, 120, 4)
+
+    received = picture("received.rgb", k)
+    truth = picture("truth.rgb", k)
+    before = picture("truth.rgb", k - 1)
+    previous = before if clean_previous else picture("received.rgb", k - 1)
+    previous_risk = np.zeros((90, 120, 4), np.float32) if clean_previous else risk(k - 1)
+    flow = np.frombuffer(piece.read("flow.f16", k, FLOW), np.float16).reshape(360, 480, 2)
+    valid = np.frombuffer(piece.read("valid.npy", k, VALID, piece.valid_offset), np.uint8).reshape(360, 480)
+    return received, risk(k), previous, previous_risk, flow, valid, truth, before
+
+
+def upload(parts, device):
+    received, risk, previous, previous_risk, flow, valid, truth, before = [np.stack(column) for column in zip(*parts)]
+    pictures = [to_tensor(x, device) for x in (received, previous, truth, before)]
+    risks = [risk_features(torch.from_numpy(x).to(device)) for x in (risk, previous_risk)]
+    target = torch.from_numpy(flow).to(device).float().permute(0, 3, 1, 2)
+    mask = torch.from_numpy(valid).to(device).float()[:, None]
+    return pictures[0], risks[0], pictures[1], risks[1], target, mask, pictures[2], pictures[3]
 
 
 def load(item, k, clean_previous, device):
-    sequence, flow, valid, _ = item
-    received = to_tensor(sequence.received[k:k + 1], device)
-    previous = to_tensor((sequence.truth if clean_previous else sequence.received)[k - 1:k], device)
-    risk = risk_features(torch.from_numpy(np.ascontiguousarray(sequence.risk[k:k + 1])).to(device))
-    previous_risk = torch.zeros_like(risk) if clean_previous else risk_features(
-        torch.from_numpy(np.ascontiguousarray(sequence.risk[k - 1:k])).to(device))
-    target = torch.from_numpy(np.ascontiguousarray(flow[k])).to(device).float().permute(2, 0, 1)[None]
-    mask = torch.from_numpy(np.ascontiguousarray(valid[k])).to(device).float()[None, None]
-    truth = to_tensor(sequence.truth[k:k + 1], device)
-    before = to_tensor(sequence.truth[k - 1:k], device)
-    return received, risk, previous, previous_risk, target, mask, truth, before
+    return upload([read(item, k, clean_previous)], device)
 
 
-def batch(pieces, size, device):
-    parts = []
-    for _ in range(size):
-        item = random.choice(pieces.items)
-        parts.append(load(item, random.choice(item[3]), random.random() < 0.5, device))
-    return [torch.cat(column) for column in zip(*parts)]
+def producer(pieces, size, queue):
+    while True:
+        parts = []
+        for _ in range(size):
+            item = random.choice(pieces.items)
+            parts.append(read(item, random.choice(item.frames), random.random() < 0.5))
+        queue.put(parts)
 
 
 def losses(model, data):
@@ -144,7 +185,7 @@ def evaluate(model, pieces, device, every=4):
     rows = []
     with torch.no_grad(), torch.autocast("cuda", torch.float16):
         for item in pieces.items:
-            for k in item[3][::every]:
+            for k in item.frames[::every]:
                 for clean in (False, True):
                     received, risk, previous, previous_risk, target, mask, truth, before = load(item, k, clean, device)
                     full, trust, _ = model(received, risk, previous, previous_risk)
@@ -155,7 +196,7 @@ def evaluate(model, pieces, device, every=4):
                     def psnr(flow):
                         error = ((warp(before, flow) - truth).pow(2).mean(1, keepdim=True) * good).sum() / good.sum()
                         return 10 * math.log10(1 / max(error.item(), 1e-10))
-                    rows.append((item[0].snr, clean, epe.item(), zero.item(), psnr(full.float()), psnr(upsampled), psnr(upsampled * 0)))
+                    rows.append((item.snr, clean, epe.item(), zero.item(), psnr(full.float()), psnr(upsampled), psnr(upsampled * 0)))
     model.train()
     lines = []
     for clean in (False, True):
@@ -177,9 +218,11 @@ def main():
     parser.add_argument("--batch", type=int, default=4)
     parser.add_argument("--rate", type=float, default=4e-4)
     parser.add_argument("--init")
+    parser.add_argument("--loaders", type=int, default=6)
     parser.add_argument("--name", default="flowA")
     parser.add_argument("--evaluate-only", action="store_true")
     args = parser.parse_args()
+    resource.setrlimit(resource.RLIMIT_NOFILE, (resource.getrlimit(resource.RLIMIT_NOFILE)[1],) * 2)
     device = "cuda"
     model = Flow().to(device)
     if args.init:
@@ -196,8 +239,11 @@ def main():
     scaler = torch.amp.GradScaler()
     started = time.time()
     path = os.path.join(args.data, "models", args.name + ".pt")
+    queue = Queue(maxsize=16)
+    for _ in range(args.loaders):
+        Thread(target=producer, args=(train, args.batch, queue), daemon=True).start()
     for number in range(1, args.steps + 1):
-        data = batch(train, args.batch, device)
+        data = upload(queue.get(), device)
         with torch.autocast("cuda", torch.float16):
             loss, epe, trust = losses(model, data)
         optimizer.zero_grad(set_to_none=True)

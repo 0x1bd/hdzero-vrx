@@ -31,7 +31,7 @@ def main():
     model = raft_large(weights=Raft_Large_Weights.DEFAULT).cuda().eval()
     for path in sys.argv[1:]:
         target = os.path.join(path, "flow.f16")
-        if os.path.exists(target):
+        if os.path.exists(target) or os.path.getsize(os.path.join(path, "truth.rgb")) == 0:
             continue
         truth, index = load(path)
         flows = np.zeros((len(truth), 360, 480, 2), np.float16)

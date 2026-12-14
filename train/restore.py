@@ -50,6 +50,16 @@ def to_tensor(pixels, device):
     return torch.from_numpy(np.ascontiguousarray(pixels)).to(device).permute(0, 3, 1, 2).float() / 255.0
 
 
+def frames(sequence, name, start, length, shape, dtype, rows):
+    files = sequence.__dict__.setdefault("files", {})
+    if name not in files:
+        files[name] = os.open(os.path.join(sequence.path, name), os.O_RDONLY)
+    row = int(np.prod(shape[1:])) * np.dtype(dtype).itemsize
+    size = shape[0] * row
+    parts = [os.pread(files[name], row * (rows.stop - rows.start), size * frame + row * rows.start) for frame in range(start, start + length)]
+    return np.frombuffer(b"".join(parts), dtype).reshape(length, rows.stop - rows.start, *shape[1:])
+
+
 def batch(pool, size, length, crop, device):
     received, truth, risk = [], [], []
     for _ in range(size):
@@ -57,10 +67,9 @@ def batch(pool, size, length, crop, device):
         start = random.choice(choices)
         y = random.randrange(0, (HEIGHT - crop) // 8 + 1) * 8
         x = random.randrange(0, (WIDTH - crop) // 16 + 1) * 16
-        frames = slice(start, start + length)
-        r = sequence.received[frames, y:y + crop, x:x + crop]
-        t = sequence.truth[frames, y:y + crop, x:x + crop]
-        k = sequence.risk[frames, y // 8:(y + crop) // 8, x // 8:(x + crop) // 8]
+        r = frames(sequence, "received.rgb", start, length, (HEIGHT, WIDTH, 3), np.uint8, range(y, y + crop))[:, :, x:x + crop]
+        t = frames(sequence, "truth.rgb", start, length, (HEIGHT, WIDTH, 3), np.uint8, range(y, y + crop))[:, :, x:x + crop]
+        k = frames(sequence, "risk.f32", start, length, (ROWS, COLUMNS, 4), np.float32, range(y // 8, (y + crop) // 8))[:, :, x // 8:(x + crop) // 8]
         if random.random() < 0.5:
             r, t, k = r[:, :, ::-1], t[:, :, ::-1], k[:, :, ::-1]
         received.append(r)
@@ -117,13 +126,17 @@ class Restorer(nn.Module):
 def run_sequence(model, received, risk, burn=0):
     outputs, flows = [], []
     state = None
+
+    def upcoming(index):
+        return (received[:, index + 1], risk[:, index + 1]) if index + 1 < received.shape[1] else None
+
     with torch.no_grad():
         for index in range(burn):
-            _, state, _ = step(model, received[:, index], risk[:, index], state)
+            _, state, _ = step(model, received[:, index], risk[:, index], state, upcoming(index))
     if state is not None:
         state = tuple(part.detach() for part in state) if isinstance(state, tuple) else state.detach()
     for index in range(burn, received.shape[1]):
-        output, state, flow = step(model, received[:, index], risk[:, index], state)
+        output, state, flow = step(model, received[:, index], risk[:, index], state, upcoming(index))
         outputs.append(output)
         flows.append(flow)
     return torch.stack(outputs, 1), flows
@@ -212,11 +225,17 @@ class Motion(nn.Module):
 
 
 class Memory(nn.Module):
-    def __init__(self, widths, hidden=32):
+    def __init__(self, widths, hidden=32, flow=False, ahead=False):
         super().__init__()
         self.hidden = hidden
-        self.motion = Motion()
-        inputs = 3 * 4 * 2 + 4 + hidden
+        self.flow = flow
+        self.ahead = ahead
+        if flow:
+            from motion import Flow
+            self.motion = Flow()
+        else:
+            self.motion = Motion()
+        inputs = 3 * 4 * 2 + 4 + hidden + int(flow) + 17 * int(ahead)
         self.encoders = nn.ModuleList()
         for w in widths[:-1]:
             self.encoders.append(block(inputs, w))
@@ -231,17 +250,30 @@ class Memory(nn.Module):
             inputs = w
         self.out = nn.Conv2d(inputs, 3 * 4 + hidden, 3, padding=1)
 
-    def step(self, received, risk, state):
+    def step(self, received, risk, state, upcoming=None):
         n, _, h, w = received.shape
         if state is None:
             previous = received
             memory = received.new_zeros(n, self.hidden, h // 2, w // 2)
         else:
             previous, memory = state
-        flow = self.motion(received, risk, previous).float()
+        if self.flow:
+            flow, trust, _ = self.motion(received, risk, previous)
+            flow = flow.float()
+            extra = [F.avg_pool2d(torch.sigmoid(trust), 2).to(received.dtype)]
+        else:
+            flow = self.motion(received, risk, previous).float()
+            extra = []
         previous = warp(previous.float(), flow).to(received.dtype)
         memory = warp(memory.float(), F.avg_pool2d(flow, 2) / 2).to(received.dtype)
-        x = torch.cat([F.pixel_unshuffle(received, 2), F.pixel_unshuffle(previous, 2), F.avg_pool2d(risk, 2), memory], 1)
+        if self.ahead:
+            following, following_risk = upcoming if upcoming is not None else (received, risk)
+            forward, forward_trust, _ = self.motion(received, risk, following)
+            forward = forward.float()
+            following = warp(following.float(), forward).to(received.dtype)
+            following_risk = warp(following_risk.float(), forward).to(received.dtype)
+            extra += [F.pixel_unshuffle(following, 2), F.avg_pool2d(following_risk, 2), F.avg_pool2d(torch.sigmoid(forward_trust), 2).to(received.dtype)]
+        x = torch.cat([F.pixel_unshuffle(received, 2), F.pixel_unshuffle(previous, 2), F.avg_pool2d(risk, 2), memory, *extra], 1)
         skips = []
         for encoder in self.encoders:
             x = encoder(x)
@@ -255,9 +287,9 @@ class Memory(nn.Module):
         return output, (output.clamp(0, 1), torch.tanh(x[:, 12:])), flow
 
 
-def step(model, received, risk, state):
+def step(model, received, risk, state, upcoming=None):
     if isinstance(model, Memory):
-        return model.step(received, risk, state)
+        return model.step(received, risk, state, upcoming)
     output = model(received, risk, received if state is None else state)
     return output, output.clamp(0, 1), None
 
@@ -267,7 +299,7 @@ def build(arch):
     if kind == "unet":
         return Restorer(int(rest[0]))
     if kind == "memory":
-        return Memory([int(w) for w in rest[0].split(",")], int(rest[1]) if len(rest) > 1 else 32)
+        return Memory([int(w) for w in rest[0].split(",")], int(rest[1]) if len(rest) > 1 else 32, "flow" in rest[2:], "ahead" in rest[2:])
     return Compact(int(rest[0]), [int(w) for w in rest[1].split(",")])
 
 

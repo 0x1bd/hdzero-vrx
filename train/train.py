@@ -1,4 +1,5 @@
 import argparse
+import resource
 import math
 import os
 import queue
@@ -27,6 +28,12 @@ def twitch(picture, truth, last, flow):
     return 255.0 * moved[..., 16:-16, 16:-16].abs().mean().item()
 
 
+def spectrum(picture, size=32):
+    *lead, c, h, w = picture.shape
+    tiles = picture.reshape(-1, c, h // size, size, w // size, size).permute(0, 1, 2, 4, 3, 5)
+    return torch.fft.rfft2(tiles.float(), norm="ortho").abs()
+
+
 def evaluate(model, pool, device, frames=None, gap=1):
     model.eval()
     rows = []
@@ -43,7 +50,13 @@ def evaluate(model, pool, device, frames=None, gap=1):
                     state = None
                 if index and sequence.index[index] != sequence.index[index - 1] + 1:
                     last = None
-                output, state, _ = step(model, received, risk, state)
+                upcoming = None
+                if index + 1 < count and sequence.index[index + 1] - sequence.index[index] <= gap:
+                    upcoming = (
+                        to_tensor(sequence.received[index + 1:index + 2], device),
+                        risk_features(torch.from_numpy(np.ascontiguousarray(sequence.risk[index + 1:index + 2])).to(device)),
+                    )
+                output, state, _ = step(model, received, risk, state, upcoming)
                 output = output.float().clamp(0, 1)
                 flow = truth_flow(truth, last[2]) if last else None
                 rows.append(
@@ -107,7 +120,11 @@ def main():
     parser.add_argument("--gap", type=int, default=1)
     parser.add_argument("--twitch", type=float, default=0.0)
     parser.add_argument("--flow", type=float, default=0.0)
+    parser.add_argument("--motion", default="")
+    parser.add_argument("--spectral", type=float, default=0.0)
+    parser.add_argument("--freeze-motion", action="store_true")
     arguments = parser.parse_args()
+    resource.setrlimit(resource.RLIMIT_NOFILE, (resource.getrlimit(resource.RLIMIT_NOFILE)[1],) * 2)
     device = "cuda"
     torch.backends.cudnn.benchmark = True
     pool = [sequence for name in arguments.sets.split(",") for sequence in sequences(os.path.join(arguments.data, name))]
@@ -118,7 +135,21 @@ def main():
     tests = {name: sequences(os.path.join(arguments.data, name)) for name in arguments.tests.split(",")}
     model = build(arguments.arch).to(device)
     if arguments.init:
-        model.load_state_dict(torch.load(arguments.init, map_location=device))
+        state = torch.load(arguments.init, map_location=device)
+        own = model.state_dict()
+        for key, value in state.items():
+            if key not in own or (arguments.motion and key.startswith("motion.")):
+                continue
+            if own[key].shape == value.shape:
+                own[key] = value
+            elif own[key].dim() == 4 and own[key].shape[0] == value.shape[0] and own[key].shape[2:] == value.shape[2:]:
+                own[key] = torch.zeros_like(own[key])
+                own[key][:, :value.shape[1]] = value
+        model.load_state_dict(own)
+    if arguments.motion:
+        model.motion.load_state_dict(torch.load(arguments.motion, map_location=device))
+    if arguments.freeze_motion:
+        model.motion.requires_grad_(False)
     if arguments.evaluate_only:
         for name in arguments.tests.split(","):
             print(name, flush=True)
@@ -131,7 +162,7 @@ def main():
         teacher.eval()
         teacher.requires_grad_(False)
     print(f"{arguments.arch} parameters {sum(p.numel() for p in model.parameters()) / 1e6:.3f} M cost {cost(model):.2f} GMAC/frame", flush=True)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=arguments.rate, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=arguments.rate, weight_decay=1e-4)
     schedule = torch.optim.lr_scheduler.OneCycleLR(optimizer, arguments.rate, total_steps=arguments.steps, pct_start=0.03)
     folder = os.path.join(arguments.data, "models")
     os.makedirs(folder, exist_ok=True)
@@ -169,6 +200,8 @@ def main():
                  - (truth[:, index] - warp(truth[:, index - 1], flows[index].detach()))).abs().mean()
                 for index in range(1, truth.shape[1])
             ) / (truth.shape[1] - 1)
+        if arguments.spectral:
+            loss = loss + arguments.spectral * (spectrum(output.float()) - spectrum(truth)).abs().mean()
         if teacher is not None:
             loss = loss + arguments.teacher_weight * (output.float() - guide).abs().mean()
         if arguments.temporal:
